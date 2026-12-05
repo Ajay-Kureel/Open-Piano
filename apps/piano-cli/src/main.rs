@@ -14,6 +14,8 @@ use piano_ingest::midi::MidiIngestor;
 use piano_ingest::{IngestionSource, TrackIngestor};
 use piano_input::midi_hw::{MidiHardwareAdapter, list_midi_input_ports};
 use piano_input::types::{ControlChange, DeviceId, InputAction};
+use std::io::{self, Write};
+use piano_ingest::stems::{DEFAULT_STEM_MODEL, prefetch_htdemucs_model};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -27,6 +29,7 @@ fn main() {
         "midi-ports" => cmd_midi_ports(),
         "play" => cmd_play(&args[2..]),
         "midi-jam" => cmd_midi_jam(&args[2..]),
+        "download-model" => cmd_download_model(),
         _ => {
             print_usage();
             process::exit(1);
@@ -228,5 +231,30 @@ fn cmd_midi_jam(args: &[String]) {
     );
     loop {
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn cmd_download_model() {
+    println!("Downloading & verifying AI stem model '{DEFAULT_STEM_MODEL}' (~200 MB)...");
+
+    let result = prefetch_htdemucs_model(|downloaded, total| {
+        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+        if total > 0 {
+            let total_mb = total as f64 / (1024.0 * 1024.0);
+            let pct = (downloaded as f64 / total as f64) * 100.0;
+            print!("\r  Progress: {pct:5.1}% ({dl_mb:.1} / {total_mb:.1} MB)");
+        } else {
+            print!("\r  Downloaded: {dl_mb:.1} MB");
+        }
+        let _ = io::stdout().flush();
+    });
+
+    println!();
+    match result {
+        Ok(()) => println!("Model '{DEFAULT_STEM_MODEL}' verified and cached. Ready to split songs!"),
+        Err(err) => {
+            eprintln!("Download failed: {err}");
+            process::exit(1);
+        }
     }
 }

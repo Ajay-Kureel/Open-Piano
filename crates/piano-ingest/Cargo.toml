@@ -7,4 +7,7 @@ license.workspace = true
 [dependencies]
 piano-core = { path = "../piano-core" }
 midly.workspace = true
+symphonia.workspace = true
+rustfft.workspace = true
+stem-splitter-core.workspace = true
 thiserror.workspace = true

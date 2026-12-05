@@ -3,6 +3,9 @@ mod stage_view;
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::Instant;
 
 use iced::keyboard;
@@ -21,7 +24,7 @@ use piano_core::score::{
 };
 use piano_core::tempo::TempoMap;
 use piano_core::types::{MidiPitch, NoteId, TrackId, Velocity};
-use piano_ingest::{IngestRouter, IngestionSource};
+use piano_ingest::{IngestRouter, IngestionSource, TranscribeMode};
 use piano_input::qwerty::{QwertyAdapter, TwoRowPianoMap};
 use piano_input::types::{ControlChange, DeviceId, InputAction};
 use piano_render::keyboard::{KeyboardRange, pitch_name_with_octave};
@@ -38,7 +41,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(Theme::Dark)
         .window(window::Settings {
-            size: Size::new(1280.0, 800.0),
+            size: Size::new(1320.0, 820.0),
             ..Default::default()
         })
         .run()
@@ -52,6 +55,11 @@ enum ActiveToneKind {
         name: String,
         detected_summary: String,
     },
+}
+
+enum IngestWorkerEvent {
+    Progress { fraction: f32, stage: String },
+    Finished(Result<SongProject, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -81,12 +89,18 @@ enum Message {
     SetDecayMs(f32),
     SetSustainLevel(f32),
     SetReleaseMs(f32),
+    // Phase 4: Audio Song & YouTube Importer
+    ToggleImportDrawer,
+    ImportAudioSongDialog,
+    YouTubeUrlChanged(String),
+    ImportYouTubeUrl,
+    SetTranscribeMode(TranscribeMode),
 }
 
 struct App {
     _audio_engine: Option<AudioEngine>,
     audio: Option<AudioHandle>,
-    ingest_router: IngestRouter,
+    ingest_router: Arc<IngestRouter>,
     controller: LessonController,
     qwerty: QwertyAdapter,
     user_held: [bool; 128],
@@ -104,11 +118,17 @@ struct App {
     sampler_root_midi: f32,
     sampler_loop_sustain: bool,
     sampler_adsr: SamplerAdsr,
+    // Phase 4 Audio / YouTube Import state
+    show_import_drawer: bool,
+    youtube_url_draft: String,
+    ingest_rx: Option<Receiver<IngestWorkerEvent>>,
+    ingest_progress: Option<(f32, String)>,
+    transcribe_mode: TranscribeMode,
 }
 
 impl App {
     fn boot() -> Self {
-        let ingest_router = IngestRouter::default_router();
+        let ingest_router = Arc::new(IngestRouter::default_router());
         let project = load_initial_project(&ingest_router);
         let (audio_engine, audio_handle, audio_status) = match AudioEngine::start(None) {
             Ok((eng, handle)) => {
@@ -128,8 +148,7 @@ impl App {
             auto_held: [false; 128],
             last_frame: Instant::now(),
             is_holding: false,
-            last_feedback: "Ready — Press Play, Open MIDI, Paste Notes, or load a Custom Tone"
-                .into(),
+            last_feedback: "Ready — Import a Song, YouTube URL, MIDI, Notes, or Custom Tone".into(),
             stage_config: StageConfig::default(),
             audio_status,
             show_notes_drawer: false,
@@ -139,6 +158,11 @@ impl App {
             sampler_root_midi: 60.0,
             sampler_loop_sustain: false,
             sampler_adsr: SamplerAdsr::default(),
+            show_import_drawer: false,
+            youtube_url_draft: String::new(),
+            ingest_rx: None,
+            ingest_progress: None,
+            transcribe_mode: TranscribeMode::FullSongAiCover,
         }
     }
 
@@ -159,6 +183,8 @@ impl App {
                 if let Some(audio) = &mut self.audio {
                     audio.collect_retired();
                 }
+                self.poll_background_ingest();
+
                 let delta_us = now
                     .saturating_duration_since(self.last_frame)
                     .as_micros()
@@ -173,8 +199,8 @@ impl App {
                 }
             }
             Message::Keyboard(ev) => {
-                // Only block QWERTY piano when typing inside Paste Notes text box
-                if self.show_notes_drawer {
+                // Suspend QWERTY piano while typing inside Paste Notes or Import URL drawers
+                if self.show_notes_drawer || self.show_import_drawer {
                     return;
                 }
                 match ev {
@@ -251,7 +277,7 @@ impl App {
                     .add_filter("MIDI Files", &["mid", "midi"])
                     .pick_file()
                 {
-                    self.load_source(IngestionSource::MidiFile(path));
+                    self.load_source_sync(IngestionSource::MidiFile(path));
                 }
                 self.last_frame = Instant::now();
             }
@@ -259,6 +285,7 @@ impl App {
                 self.show_notes_drawer = !self.show_notes_drawer;
                 if self.show_notes_drawer {
                     self.show_tone_drawer = false;
+                    self.show_import_drawer = false;
                     let stop = self.controller.pause();
                     self.dispatch_autoplay(stop);
                 }
@@ -268,7 +295,7 @@ impl App {
             }
             Message::LoadTextNotes => {
                 let source = IngestionSource::TextNotes(self.notes_draft.clone());
-                if self.load_source(source) {
+                if self.load_source_sync(source) {
                     self.show_notes_drawer = false;
                 }
             }
@@ -295,6 +322,7 @@ impl App {
                 self.show_tone_drawer = !self.show_tone_drawer;
                 if self.show_tone_drawer {
                     self.show_notes_drawer = false;
+                    self.show_import_drawer = false;
                 }
             }
             Message::UseBuiltInPiano => {
@@ -402,6 +430,111 @@ impl App {
                 self.sampler_adsr.release_ms = v;
                 self.push_sampler_adsr();
             }
+            Message::ToggleImportDrawer => {
+                self.show_import_drawer = !self.show_import_drawer;
+                if self.show_import_drawer {
+                    self.show_notes_drawer = false;
+                    self.show_tone_drawer = false;
+                }
+            }
+            Message::ImportAudioSongDialog => {
+                if self.ingest_rx.is_some() {
+                    return;
+                }
+                let stop = self.controller.pause();
+                self.dispatch_autoplay(stop);
+
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import Song Audio for Transcription")
+                    .add_filter("Audio Songs", &["mp3", "wav", "flac", "ogg", "m4a"])
+                    .pick_file()
+                {
+                    self.start_background_ingest(IngestionSource::AudioFile { path, mode: self.transcribe_mode });
+                }
+                self.last_frame = Instant::now();
+            }
+            Message::YouTubeUrlChanged(url) => {
+                self.youtube_url_draft = url;
+            }
+            Message::ImportYouTubeUrl => {
+                if self.ingest_rx.is_some() {
+                    return;
+                }
+                let url = self.youtube_url_draft.trim().to_string();
+                if url.is_empty() {
+                    self.last_feedback = "Paste a YouTube song URL first".into();
+                    return;
+                }
+                let stop = self.controller.pause();
+                self.dispatch_autoplay(stop);
+                self.start_background_ingest(IngestionSource::YouTubeUrl { url, mode: self.transcribe_mode });
+            }
+            Message::SetTranscribeMode(mode) => {
+                self.transcribe_mode = mode;
+            }
+        }
+    }
+
+    fn start_background_ingest(&mut self, source: IngestionSource) {
+        let (tx, rx) = mpsc::channel();
+        let router = Arc::clone(&self.ingest_router);
+        self.ingest_rx = Some(rx);
+        self.ingest_progress = Some((0.05, "Starting ingestion...".into()));
+        self.last_feedback = "Transcribing song in background...".into();
+
+        thread::spawn(move || {
+            let result = router
+                .ingest_with_progress(&source, &mut |fraction, stage| {
+                    let _ = tx.send(IngestWorkerEvent::Progress {
+                        fraction,
+                        stage: stage.to_string(),
+                    });
+                })
+                .map_err(|e| e.to_string());
+
+            let _ = tx.send(IngestWorkerEvent::Finished(result));
+        });
+    }
+
+    fn poll_background_ingest(&mut self) {
+        let mut finished: Option<Result<SongProject, String>> = None;
+        let mut disconnected = false;
+
+        if let Some(rx) = &self.ingest_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(IngestWorkerEvent::Progress { fraction, stage }) => {
+                        self.ingest_progress = Some((fraction, stage));
+                    }
+                    Ok(IngestWorkerEvent::Finished(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(res) = finished {
+            self.ingest_rx = None;
+            self.ingest_progress = None;
+            match res {
+                Ok(project) => {
+                    self.install_project(project);
+                    self.show_import_drawer = false;
+                }
+                Err(err) => {
+                    self.last_feedback = format!("Import failed: {err}");
+                }
+            }
+        } else if disconnected {
+            self.ingest_rx = None;
+            self.ingest_progress = None;
+            self.last_feedback = "Background import terminated unexpectedly".into();
         }
     }
 
@@ -425,20 +558,26 @@ impl App {
         }
     }
 
-    fn load_source(&mut self, source: IngestionSource) -> bool {
+    fn install_project(&mut self, project: SongProject) {
+        let mode = self.controller.mode();
+        let tempo = self.controller.tempo_multiplier();
+        let title = project.title.clone();
+        let track_count = project.tracks.len();
+        let note_count: usize = project.tracks.iter().map(|t| t.notes.len()).sum();
+
+        self.dispatch_autoplay(vec![AutoPlayEvent::AllNotesOff]);
+        self.controller = LessonController::new(project, mode);
+        self.controller.set_tempo_multiplier(tempo);
+        self.is_holding = false;
+        self.last_frame = Instant::now();
+        self.last_feedback =
+            format!("Loaded '{title}' ({track_count} track(s), {note_count} notes)");
+    }
+
+    fn load_source_sync(&mut self, source: IngestionSource) -> bool {
         match self.ingest_router.ingest(&source) {
             Ok(project) => {
-                let mode = self.controller.mode();
-                let tempo = self.controller.tempo_multiplier();
-                let title = project.title.clone();
-                let track_count = project.tracks.len();
-
-                self.dispatch_autoplay(vec![AutoPlayEvent::AllNotesOff]);
-                self.controller = LessonController::new(project, mode);
-                self.controller.set_tempo_multiplier(tempo);
-                self.is_holding = false;
-                self.last_frame = Instant::now();
-                self.last_feedback = format!("Loaded '{title}' ({track_count} track(s))");
+                self.install_project(project);
                 true
             }
             Err(err) => {
@@ -548,6 +687,7 @@ impl App {
         let mode = self.controller.mode();
         let stats = self.controller.stats();
         let tempo = self.controller.tempo_multiplier();
+        let is_importing = self.ingest_rx.is_some();
 
         let mode_btn = |label: &'static str, target: LessonMode| {
             let style = if mode == target {
@@ -581,7 +721,7 @@ impl App {
                 text(format!("Speed {:.0}%", tempo * 100.0)).size(12),
                 slider(0.25..=2.0, tempo, Message::SetTempo)
                     .step(0.05_f32)
-                    .width(95),
+                    .width(90),
                 button(text("Oct -").size(12))
                     .style(button::secondary)
                     .on_press(Message::ShiftOctave(-1)),
@@ -602,6 +742,13 @@ impl App {
                 button(text("Open MIDI").size(12))
                     .style(button::secondary)
                     .on_press(Message::OpenMidiDialog),
+                button(text("Import Song / YT").size(12))
+                    .style(if self.show_import_drawer || is_importing {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::ToggleImportDrawer),
                 button(text("Paste Notes").size(12))
                     .style(if self.show_notes_drawer {
                         button::primary
@@ -617,7 +764,7 @@ impl App {
                     })
                     .on_press(Message::ToggleToneDrawer),
             ]
-            .spacing(7)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([8, 10])
@@ -680,6 +827,66 @@ impl App {
         .height(Length::Fill);
 
         let mut layout = column![transport_bar, status_bar];
+        
+        if self.show_import_drawer || is_importing {
+            let mode_row = row![
+                text("Engine:").size(12),
+                button(text("Full Song -> Piano Cover (AI Stems)").size(12))
+                    .style(if self.transcribe_mode == TranscribeMode::FullSongAiCover {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe((!is_importing).then_some(Message::SetTranscribeMode(
+                        TranscribeMode::FullSongAiCover
+                    ))),
+                button(text("Solo Instrument (Fast)").size(12))
+                    .style(if self.transcribe_mode == TranscribeMode::SoloInstrumentFast {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press_maybe((!is_importing).then_some(Message::SetTranscribeMode(
+                        TranscribeMode::SoloInstrumentFast
+                    ))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            let mut import_controls = row![
+                button(text("Import Audio File (MP3/WAV/FLAC/OGG/M4A)").size(12))
+                    .style(button::primary)
+                    .on_press_maybe((!is_importing).then_some(Message::ImportAudioSongDialog)),
+                text_input(
+                    "Paste YouTube song URL (https://www.youtube.com/watch?v=...)",
+                    &self.youtube_url_draft,
+                )
+                .on_input(Message::YouTubeUrlChanged)
+                .on_submit(Message::ImportYouTubeUrl)
+                .width(Length::Fill),
+                button(text(if is_importing { "Working..." } else { "Import YouTube" }).size(12))
+                    .style(button::primary)
+                    .on_press_maybe((!is_importing).then_some(Message::ImportYouTubeUrl)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if !is_importing {
+                import_controls = import_controls.push(
+                    button(text("Close").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::ToggleImportDrawer),
+                );
+            }
+
+            let mut import_col = column![mode_row, import_controls].spacing(6);
+            if let Some((frac, stage)) = &self.ingest_progress {
+                import_col = import_col.push(
+                    text(format!("Progress: {:3.0}% — {stage}", frac * 100.0)).size(12),
+                );
+            }
+
+            layout = layout.push(container(import_col).padding([6, 12]).width(Length::Fill));
+        }
 
         if self.show_notes_drawer {
             let notes_drawer = container(
