@@ -19,11 +19,34 @@ impl TempoMap {
     pub fn new(ppq: u16, mut events: Vec<TempoEvent>) -> Self {
         assert!(ppq > 0, "PPQ must be greater than zero");
         events.sort_by_key(|e| e.tick);
-        events.dedup_by_key(|e| e.tick); // Keep last tempo change if duplicates share a tick
-        if events.first().is_none_or(|e| e.tick != 0) {
-            events.insert(0, TempoEvent { tick: 0, us_per_beat: DEFAULT_US_PER_BEAT });
+
+        let mut deduped: Vec<TempoEvent> = Vec::with_capacity(events.len());
+        for ev in events {
+            if let Some(last) = deduped.last_mut()
+                && last.tick == ev.tick
+            {
+                *last = ev; // Keep the latest tempo change at the same tick
+            } else {
+                deduped.push(ev);
+            }
         }
+        events = deduped;
+
+        if events.first().is_none_or(|e| e.tick != 0) {
+            events.insert(
+                0,
+                TempoEvent {
+                    tick: 0,
+                    us_per_beat: DEFAULT_US_PER_BEAT,
+                },
+            );
+        }
+
         Self { ppq, events }
+    }
+
+    pub fn events(&self) -> &[TempoEvent] {
+        &self.events
     }
 
     /// Converts a canonical tick position to canonical 1.0x microseconds.
@@ -77,7 +100,10 @@ impl TempoMap {
 
     /// Converts a small real-time window (e.g., 30 ms chord epsilon) to ticks at a given song position.
     pub fn duration_ms_to_ticks_at(&self, tick: Tick, ms: u64) -> Tick {
-        let idx = self.events.partition_point(|e| e.tick <= tick).saturating_sub(1);
+        let idx = self
+            .events
+            .partition_point(|e| e.tick <= tick)
+            .saturating_sub(1);
         let us_per_beat = self.events[idx].us_per_beat as u128;
         let us = (ms as u128) * 1_000;
         ((us * self.ppq as u128) / us_per_beat) as u64

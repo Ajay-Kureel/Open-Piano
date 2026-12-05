@@ -1,0 +1,10 @@
+[package]
+name = "piano-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+piano-core = { path = "../../crates/piano-core" }
+piano-ingest = { path = "../../crates/piano-ingest" }
+serde_json.workspace = true

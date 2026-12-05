@@ -44,3 +44,9 @@ impl PlaybackClock {
         tempo_map.us_to_tick(self.score_us as u64)
     }
 }
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
