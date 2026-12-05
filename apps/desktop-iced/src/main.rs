@@ -9,8 +9,11 @@ use iced::keyboard;
 use iced::widget::{button, canvas, column, container, row, slider, text, text_input};
 use iced::window;
 use iced::{Alignment, Element, Length, Size, Subscription, Theme};
+use piano_audio::backend::{FallbackPianoBackend, SoundFontBackend};
 use piano_audio::command::AudioCommand;
 use piano_audio::engine::{AudioEngine, AudioHandle};
+use piano_audio::profiler::SampleProfile;
+use piano_audio::sampler::{CustomSamplerBackend, SamplerAdsr};
 use piano_core::controller::{AutoPlayEvent, LessonController};
 use piano_core::policy::{LessonMode, NoteFeedback};
 use piano_core::score::{
@@ -35,10 +38,20 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(Theme::Dark)
         .window(window::Settings {
-            size: Size::new(1280.0, 780.0),
+            size: Size::new(1280.0, 800.0),
             ..Default::default()
         })
         .run()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveToneKind {
+    BuiltInPiano,
+    SoundFont(String),
+    CustomTone {
+        name: String,
+        detected_summary: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +70,17 @@ enum Message {
     NotesDraftChanged(String),
     LoadTextNotes,
     CycleTrackRole(TrackId),
+    // Phase 3: Tone Studio
+    ToggleToneDrawer,
+    UseBuiltInPiano,
+    LoadCustomToneDialog,
+    LoadSoundFontDialog,
+    ShiftToneRoot(f32),
+    ToggleToneLoop,
+    SetAttackMs(f32),
+    SetDecayMs(f32),
+    SetSustainLevel(f32),
+    SetReleaseMs(f32),
 }
 
 struct App {
@@ -74,6 +98,12 @@ struct App {
     audio_status: String,
     show_notes_drawer: bool,
     notes_draft: String,
+    // Phase 3 Tone Studio state
+    show_tone_drawer: bool,
+    active_tone: ActiveToneKind,
+    sampler_root_midi: f32,
+    sampler_loop_sustain: bool,
+    sampler_adsr: SamplerAdsr,
 }
 
 impl App {
@@ -98,11 +128,17 @@ impl App {
             auto_held: [false; 128],
             last_frame: Instant::now(),
             is_holding: false,
-            last_feedback: "Ready — Press Play, Open MIDI, or Paste Notes".into(),
+            last_feedback: "Ready — Press Play, Open MIDI, Paste Notes, or load a Custom Tone"
+                .into(),
             stage_config: StageConfig::default(),
             audio_status,
             show_notes_drawer: false,
             notes_draft: SAMPLE_NOTES_PRESET.to_string(),
+            show_tone_drawer: false,
+            active_tone: ActiveToneKind::BuiltInPiano,
+            sampler_root_midi: 60.0,
+            sampler_loop_sustain: false,
+            sampler_adsr: SamplerAdsr::default(),
         }
     }
 
@@ -120,6 +156,9 @@ impl App {
     fn update(&mut self, message: Message) {
         match message {
             Message::FrameTick(now) => {
+                if let Some(audio) = &mut self.audio {
+                    audio.collect_retired();
+                }
                 let delta_us = now
                     .saturating_duration_since(self.last_frame)
                     .as_micros()
@@ -134,7 +173,7 @@ impl App {
                 }
             }
             Message::Keyboard(ev) => {
-                // Suspend QWERTY piano while typing inside the Paste Notes drawer
+                // Only block QWERTY piano when typing inside Paste Notes text box
                 if self.show_notes_drawer {
                     return;
                 }
@@ -219,6 +258,7 @@ impl App {
             Message::ToggleNotesDrawer => {
                 self.show_notes_drawer = !self.show_notes_drawer;
                 if self.show_notes_drawer {
+                    self.show_tone_drawer = false;
                     let stop = self.controller.pause();
                     self.dispatch_autoplay(stop);
                 }
@@ -251,6 +291,137 @@ impl App {
                     self.is_holding = false;
                 }
             }
+            Message::ToggleToneDrawer => {
+                self.show_tone_drawer = !self.show_tone_drawer;
+                if self.show_tone_drawer {
+                    self.show_notes_drawer = false;
+                }
+            }
+            Message::UseBuiltInPiano => {
+                if let Some(audio) = &mut self.audio {
+                    let sr = audio.sample_rate();
+                    audio.swap_generator(Box::new(FallbackPianoBackend::new(sr)));
+                    self.active_tone = ActiveToneKind::BuiltInPiano;
+                    self.last_feedback = "Switched to Built-In Piano".into();
+                }
+            }
+            Message::LoadCustomToneDialog => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Select Custom Tone Audio Clip")
+                    .add_filter("Audio Files", &["wav", "mp3", "flac", "ogg", "m4a"])
+                    .pick_file()
+                {
+                    match SampleProfile::from_file(&path) {
+                        Ok(profile) => {
+                            let name = profile.name.clone();
+                            let dur = profile.duration_secs();
+                            let root = profile.root_midi;
+                            let detected_summary = match profile.detected_hz {
+                                Some(hz) => {
+                                    let nearest = root.round().clamp(0.0, 127.0) as u8;
+                                    let cents = ((root - nearest as f32) * 100.0).round() as i32;
+                                    format!(
+                                        "{hz:.1} Hz -> {} ({cents:+} ct) | {dur:.2}s",
+                                        pitch_name_with_octave(nearest)
+                                    )
+                                }
+                                None => format!("Unpitched -> mapped to C4 | {dur:.2}s"),
+                            };
+
+                            if let Some(audio) = &mut self.audio {
+                                let sr = audio.sample_rate();
+                                let backend = CustomSamplerBackend::new(profile, sr).with_settings(
+                                    root,
+                                    self.sampler_loop_sustain,
+                                    self.sampler_adsr,
+                                );
+                                audio.swap_generator(Box::new(backend));
+                                self.sampler_root_midi = root;
+                                self.active_tone = ActiveToneKind::CustomTone {
+                                    name: name.clone(),
+                                    detected_summary: detected_summary.clone(),
+                                };
+                                self.last_feedback =
+                                    format!("Custom Tone '{name}' active ({detected_summary})");
+                            }
+                        }
+                        Err(err) => {
+                            self.last_feedback = format!("Custom Tone error: {err}");
+                        }
+                    }
+                }
+                self.last_frame = Instant::now();
+            }
+            Message::LoadSoundFontDialog => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Load SoundFont (.sf2)")
+                    .add_filter("SoundFont", &["sf2"])
+                    .pick_file()
+                    && let Some(audio) = &mut self.audio
+                {
+                    let sr = audio.sample_rate();
+                    match SoundFontBackend::from_sf2_file(&path, sr) {
+                        Ok(sf) => {
+                            let name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("SoundFont")
+                                .to_string();
+                            audio.swap_generator(Box::new(sf));
+                            self.active_tone = ActiveToneKind::SoundFont(name.clone());
+                            self.last_feedback = format!("Loaded SoundFont '{name}'");
+                        }
+                        Err(err) => {
+                            self.last_feedback = format!("SoundFont error: {err}");
+                        }
+                    }
+                }
+                self.last_frame = Instant::now();
+            }
+            Message::ShiftToneRoot(semitones) => {
+                self.sampler_root_midi = (self.sampler_root_midi + semitones).clamp(12.0, 108.0);
+                self.push_sampler_options();
+            }
+            Message::ToggleToneLoop => {
+                self.sampler_loop_sustain = !self.sampler_loop_sustain;
+                self.push_sampler_options();
+            }
+            Message::SetAttackMs(v) => {
+                self.sampler_adsr.attack_ms = v;
+                self.push_sampler_adsr();
+            }
+            Message::SetDecayMs(v) => {
+                self.sampler_adsr.decay_ms = v;
+                self.push_sampler_adsr();
+            }
+            Message::SetSustainLevel(v) => {
+                self.sampler_adsr.sustain_level = v;
+                self.push_sampler_adsr();
+            }
+            Message::SetReleaseMs(v) => {
+                self.sampler_adsr.release_ms = v;
+                self.push_sampler_adsr();
+            }
+        }
+    }
+
+    fn push_sampler_options(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.send(AudioCommand::SetSamplerOptions {
+                root_midi: self.sampler_root_midi,
+                loop_sustain: self.sampler_loop_sustain,
+            });
+        }
+    }
+
+    fn push_sampler_adsr(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.send(AudioCommand::SetSamplerAdsr {
+                attack_ms: self.sampler_adsr.attack_ms,
+                decay_ms: self.sampler_adsr.decay_ms,
+                sustain_level: self.sampler_adsr.sustain_level,
+                release_ms: self.sampler_adsr.release_ms,
+            });
         }
     }
 
@@ -365,6 +536,14 @@ impl App {
         };
     }
 
+    fn active_tone_label(&self) -> String {
+        match &self.active_tone {
+            ActiveToneKind::BuiltInPiano => "Built-In Piano".into(),
+            ActiveToneKind::SoundFont(name) => format!("SF2: {name}"),
+            ActiveToneKind::CustomTone { name, .. } => format!("Tone: {name}"),
+        }
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let mode = self.controller.mode();
         let stats = self.controller.stats();
@@ -399,10 +578,10 @@ impl App {
                 mode_btn("Demo", LessonMode::Demo),
                 mode_btn("Flow", LessonMode::Flow),
                 mode_btn("Wait", LessonMode::Wait),
-                text(format!("Speed {:.0}%", tempo * 100.0)).size(13),
+                text(format!("Speed {:.0}%", tempo * 100.0)).size(12),
                 slider(0.25..=2.0, tempo, Message::SetTempo)
-                    .step(0.05)
-                    .width(110),
+                    .step(0.05_f32)
+                    .width(95),
                 button(text("Oct -").size(12))
                     .style(button::secondary)
                     .on_press(Message::ShiftOctave(-1)),
@@ -430,14 +609,20 @@ impl App {
                         button::secondary
                     })
                     .on_press(Message::ToggleNotesDrawer),
+                button(text("Tone Studio").size(12))
+                    .style(if self.show_tone_drawer {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::ToggleToneDrawer),
             ]
-            .spacing(8)
+            .spacing(7)
             .align_y(Alignment::Center),
         )
         .padding([8, 10])
         .width(Length::Fill);
 
-        // Per-track role selector strip (click any track to cycle Practice / AutoPlay / Muted)
         let mut track_row = row![text("Tracks:").size(12)]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -464,7 +649,8 @@ impl App {
             row![
                 track_row,
                 text(format!(
-                    "  |  Hits: {}  Misses: {}  Streak: {}  Acc: {:.0}%{}  |  {}  |  {}",
+                    "  |  {}  |  Hits: {}  Miss: {}  Streak: {}  Acc: {:.0}%{}  |  {}  |  {}",
+                    self.active_tone_label(),
                     stats.hits,
                     stats.misses,
                     stats.current_streak,
@@ -519,6 +705,106 @@ impl App {
             .width(Length::Fill);
 
             layout = layout.push(notes_drawer);
+        }
+
+        if self.show_tone_drawer {
+            let source_row = row![
+                button(text("Built-In Piano").size(12))
+                    .style(if matches!(self.active_tone, ActiveToneKind::BuiltInPiano) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::UseBuiltInPiano),
+                button(text("Load Custom Tone (WAV/MP3/FLAC/OGG)").size(12))
+                    .style(
+                        if matches!(self.active_tone, ActiveToneKind::CustomTone { .. }) {
+                            button::primary
+                        } else {
+                            button::secondary
+                        }
+                    )
+                    .on_press(Message::LoadCustomToneDialog),
+                button(text("Load .SF2 SoundFont").size(12))
+                    .style(if matches!(self.active_tone, ActiveToneKind::SoundFont(_)) {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::LoadSoundFontDialog),
+                text(match &self.active_tone {
+                    ActiveToneKind::CustomTone {
+                        name,
+                        detected_summary,
+                    } => format!("Active: {name} ({detected_summary})"),
+                    ActiveToneKind::SoundFont(name) => format!("SoundFont: {name}"),
+                    ActiveToneKind::BuiltInPiano => {
+                        "Tip: Load any short sound clip (hum, bell, synth, guitar pluck) to map across all keys"
+                            .into()
+                    }
+                })
+                .size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut tone_panel = column![source_row].spacing(6);
+
+            if matches!(self.active_tone, ActiveToneKind::CustomTone { .. }) {
+                let root_note = pitch_name_with_octave(
+                    self.sampler_root_midi.round().clamp(0.0, 127.0) as u8,
+                );
+                let dsp_row = row![
+                    button(text("Root -1").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::ShiftToneRoot(-1.0)),
+                    text(format!("Root: {root_note}")).size(12),
+                    button(text("Root +1").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::ShiftToneRoot(1.0)),
+                    button(
+                        text(if self.sampler_loop_sustain {
+                            "Loop Sustain: ON"
+                        } else {
+                            "Loop Sustain: OFF"
+                        })
+                        .size(12)
+                    )
+                    .style(if self.sampler_loop_sustain {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::ToggleToneLoop),
+                    text(format!("Atk {:.0}ms", self.sampler_adsr.attack_ms)).size(12),
+                    slider(1.0..=300.0, self.sampler_adsr.attack_ms, Message::SetAttackMs)
+                        .width(75),
+                    text(format!("Dec {:.0}ms", self.sampler_adsr.decay_ms)).size(12),
+                    slider(10.0..=1500.0, self.sampler_adsr.decay_ms, Message::SetDecayMs)
+                        .width(75),
+                    text(format!("Sus {:.0}%", self.sampler_adsr.sustain_level * 100.0)).size(12),
+                    slider(
+                        0.05..=1.0,
+                        self.sampler_adsr.sustain_level,
+                        Message::SetSustainLevel
+                    )
+                    .step(0.05_f32)
+                    .width(70),
+                    text(format!("Rel {:.0}ms", self.sampler_adsr.release_ms)).size(12),
+                    slider(
+                        20.0..=2000.0,
+                        self.sampler_adsr.release_ms,
+                        Message::SetReleaseMs
+                    )
+                    .width(75),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center);
+
+                tone_panel = tone_panel.push(dsp_row);
+            }
+
+            layout = layout.push(container(tone_panel).padding([6, 12]).width(Length::Fill));
         }
 
         layout

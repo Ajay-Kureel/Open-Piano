@@ -20,6 +20,16 @@ pub enum AudioCommand {
         channel: u8,
         program: u8,
     },
+    SetSamplerAdsr {
+        attack_ms: f32,
+        decay_ms: f32,
+        sustain_level: f32,
+        release_ms: f32,
+    },
+    SetSamplerOptions {
+        root_midi: f32,
+        loop_sustain: bool,
+    },
     AllNotesOff,
     SetMasterVolume(f32),
 }

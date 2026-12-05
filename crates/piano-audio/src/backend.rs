@@ -70,6 +70,7 @@ impl SoundGenerator for SoundFontBackend {
                 self.synth.note_off_all(false);
             }
             AudioCommand::SetMasterVolume(_) => {} // Applied at master mix stage
+            _ => {}
         }
     }
 
@@ -175,6 +176,7 @@ impl SoundGenerator for FallbackPianoBackend {
                 self.sustain_down = [false; 16];
             }
             AudioCommand::ProgramChange { .. } | AudioCommand::SetMasterVolume(_) => {}
+            _ => {}
         }
     }
 

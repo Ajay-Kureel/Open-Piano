@@ -11,6 +11,7 @@ use crate::backend::{BackendError, FallbackPianoBackend, SoundFontBackend, Sound
 use crate::command::AudioCommand;
 
 const COMMAND_QUEUE_CAPACITY: usize = 2048;
+const SWAP_QUEUE_CAPACITY: usize = 8;
 const SCRATCH_CHUNK_FRAMES: usize = 1024;
 
 #[derive(Debug, Error)]
@@ -25,9 +26,17 @@ pub enum AudioError {
     Backend(#[from] BackendError),
 }
 
-/// Thread-safe handle used by the UI, InputHub, and LessonController to push real-time audio events.
+struct AudioThreadChannels {
+    cmd_rx: Consumer<AudioCommand>,
+    swap_rx: Consumer<Box<dyn SoundGenerator>>,
+    retire_tx: Producer<Box<dyn SoundGenerator>>,
+}
+
+/// Thread-safe handle used by the UI, InputHub, and LessonController.
 pub struct AudioHandle {
     producer: Producer<AudioCommand>,
+    swap_tx: Producer<Box<dyn SoundGenerator>>,
+    retire_rx: Consumer<Box<dyn SoundGenerator>>,
     sample_rate: u32,
     frames_rendered: Arc<AtomicU64>,
 }
@@ -38,11 +47,23 @@ impl AudioHandle {
         self.producer.push(cmd).is_ok()
     }
 
+    /// Hot-swaps the active sound generator with zero locks and zero audio-thread deallocation.
+    pub fn swap_generator(&mut self, next: Box<dyn SoundGenerator>) -> bool {
+        self.collect_retired();
+        self.swap_tx.push(next).is_ok()
+    }
+
+    /// Drops any old generators returned by the audio thread safely on the caller thread.
+    pub fn collect_retired(&mut self) {
+        while let Ok(old) = self.retire_rx.pop() {
+            drop(old);
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    /// Monotonic audio-hardware frame counter (foundation for Phase 2 A/V sync).
     pub fn frames_rendered(&self) -> u64 {
         self.frames_rendered.load(Ordering::Acquire)
     }
@@ -61,8 +82,6 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Starts the real-time audio stream using a `.sf2` SoundFont if provided,
-    /// or falls back to the built-in pure-Rust polyphonic piano synthesizer.
     pub fn start(sf2_path: Option<&Path>) -> Result<(Self, AudioHandle), AudioError> {
         let host = cpal::default_host();
         let device = host
@@ -84,30 +103,40 @@ impl AudioEngine {
             None => Box::new(FallbackPianoBackend::new(sample_rate)),
         };
 
-        let (producer, consumer) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
+        let (producer, cmd_rx) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
+        let (swap_tx, swap_rx) = RingBuffer::<Box<dyn SoundGenerator>>::new(SWAP_QUEUE_CAPACITY);
+        let (retire_tx, retire_rx) =
+            RingBuffer::<Box<dyn SoundGenerator>>::new(SWAP_QUEUE_CAPACITY);
         let frames_rendered = Arc::new(AtomicU64::new(0));
+
+        let channels = AudioThreadChannels {
+            cmd_rx,
+            swap_rx,
+            retire_tx,
+        };
 
         let stream = match sample_format {
             SampleFormat::F32 => {
-                Self::build_typed_stream::<f32>(&device, config, generator, consumer, &frames_rendered)?
+                Self::build_typed_stream::<f32>(&device, config, generator, channels, &frames_rendered)?
             }
             SampleFormat::I16 => {
-                Self::build_typed_stream::<i16>(&device, config, generator, consumer, &frames_rendered)?
+                Self::build_typed_stream::<i16>(&device, config, generator, channels, &frames_rendered)?
             }
             SampleFormat::I32 => {
-                Self::build_typed_stream::<i32>(&device, config, generator, consumer, &frames_rendered)?
+                Self::build_typed_stream::<i32>(&device, config, generator, channels, &frames_rendered)?
             }
             SampleFormat::U16 => {
-                Self::build_typed_stream::<u16>(&device, config, generator, consumer, &frames_rendered)?
+                Self::build_typed_stream::<u16>(&device, config, generator, channels, &frames_rendered)?
             }
             other => return Err(AudioError::UnsupportedSampleFormat(other)),
         };
 
-        // Explicit play() is mandatory across all backends in cpal 0.18
         stream.play()?;
 
         let handle = AudioHandle {
             producer,
+            swap_tx,
+            retire_rx,
             sample_rate,
             frames_rendered,
         };
@@ -132,7 +161,7 @@ impl AudioEngine {
         device: &cpal::Device,
         config: StreamConfig,
         mut generator: Box<dyn SoundGenerator>,
-        mut consumer: Consumer<AudioCommand>,
+        mut ch: AudioThreadChannels,
         frames_rendered: &Arc<AtomicU64>,
     ) -> Result<Stream, cpal::Error>
     where
@@ -141,7 +170,6 @@ impl AudioEngine {
         let channels = config.channels as usize;
         let frames_counter = Arc::clone(frames_rendered);
 
-        // Pre-allocated once before audio thread starts -> zero runtime allocations
         let mut scratch_left = vec![0.0_f32; SCRATCH_CHUNK_FRAMES];
         let mut scratch_right = vec![0.0_f32; SCRATCH_CHUNK_FRAMES];
         let mut master_volume = 0.85_f32;
@@ -153,8 +181,14 @@ impl AudioEngine {
         device.build_output_stream(
             config,
             move |output: &mut [T], _info: &OutputCallbackInfo| {
-                // 1. Wait-free drain of pending commands
-                while let Ok(cmd) = consumer.pop() {
+                // 1. Wait-free hot-swap of SoundGenerator (old one retired to UI thread)
+                while let Ok(next_gen) = ch.swap_rx.pop() {
+                    let old = std::mem::replace(&mut generator, next_gen);
+                    let _ = ch.retire_tx.push(old);
+                }
+
+                // 2. Wait-free drain of pending commands
+                while let Ok(cmd) = ch.cmd_rx.pop() {
                     if let AudioCommand::SetMasterVolume(vol) = cmd {
                         master_volume = vol.clamp(0.0, 1.5);
                     } else {
@@ -162,7 +196,7 @@ impl AudioEngine {
                     }
                 }
 
-                // 2. Render in bounded chunks so we never allocate even for huge OS buffers
+                // 3. Render in bounded chunks with zero allocations
                 let total_frames = output.len() / channels.max(1);
                 let mut frame_offset = 0;
 

@@ -9,4 +9,5 @@ piano-core = { path = "../piano-core" }
 cpal.workspace = true
 rtrb.workspace = true
 rustysynth.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
