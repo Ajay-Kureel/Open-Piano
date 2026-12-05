@@ -1,0 +1,12 @@
+[package]
+name = "piano-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+piano-core = { path = "../piano-core" }
+cpal.workspace = true
+rtrb.workspace = true
+rustysynth.workspace = true
+thiserror.workspace = true

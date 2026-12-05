@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 piano-core = { path = "../../crates/piano-core" }
 piano-ingest = { path = "../../crates/piano-ingest" }
+piano-audio = { path = "../../crates/piano-audio" }
+piano-input = { path = "../../crates/piano-input" }
 serde_json.workspace = true

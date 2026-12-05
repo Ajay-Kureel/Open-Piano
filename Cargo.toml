@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/piano-core",
     "crates/piano-ingest",
-    "apps/piano-cli",
+    "apps/piano-cli", "crates/piano-audio", "crates/piano-input",
 ]
 
 [workspace.package]
@@ -16,3 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 midly = "0.5"
+cpal = "0.18"
+rtrb = "0.3"
+midir = "0.11"
+rustysynth = "1.3"

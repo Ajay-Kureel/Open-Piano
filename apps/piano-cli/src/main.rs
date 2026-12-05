@@ -2,32 +2,120 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use piano_audio::command::AudioCommand;
+use piano_audio::engine::AudioEngine;
 use piano_core::chord::build_chord_gates;
+use piano_core::controller::{AutoPlayEvent, LessonController};
+use piano_core::policy::LessonMode;
 use piano_ingest::midi::MidiIngestor;
 use piano_ingest::{IngestionSource, TrackIngestor};
+use piano_input::midi_hw::{MidiHardwareAdapter, list_midi_input_ports};
+use piano_input::types::{ControlChange, DeviceId, InputAction};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 || args[1] != "inspect" {
-        eprintln!("Usage: piano-cli inspect <path/to/song.mid> [--json <output.json>]");
+    if args.len() < 2 {
+        print_usage();
         process::exit(1);
     }
 
-    let midi_path = PathBuf::from(&args[2]);
-    let json_out = args
-        .windows(2)
-        .find(|w| w[0] == "--json")
-        .map(|w| PathBuf::from(&w[1]));
-
-    let ingestor = MidiIngestor::new();
-    let project = match ingestor.ingest(&IngestionSource::MidiFile(midi_path)) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Ingestion failed: {err}");
+    match args[1].as_str() {
+        "inspect" => cmd_inspect(&args[2..]),
+        "midi-ports" => cmd_midi_ports(),
+        "play" => cmd_play(&args[2..]),
+        "midi-jam" => cmd_midi_jam(&args[2..]),
+        _ => {
+            print_usage();
             process::exit(1);
         }
+    }
+}
+
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  piano-cli inspect <song.mid> [--json <out.json>]");
+    eprintln!("  piano-cli play <song.mid> [--sf2 <piano.sf2>] [--tempo <0.25..2.0>]");
+    eprintln!("  piano-cli midi-ports");
+    eprintln!("  piano-cli midi-jam <port_index> [--sf2 <piano.sf2>]");
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn cmd_inspect(args: &[String]) {
+    let Some(path_str) = args.first() else {
+        print_usage();
+        process::exit(1);
     };
+    let project = MidiIngestor::new()
+        .ingest(&IngestionSource::MidiFile(PathBuf::from(path_str)))
+        .unwrap_or_else(|e| {
+            eprintln!("Ingestion failed: {e}");
+            process::exit(1);
+        });
+
+    let max_tick = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.notes.iter())
+        .map(|n| n.end_tick())
+        .max()
+        .unwrap_or(0);
+    let duration_sec = project.tempo_map.tick_to_us(max_tick) as f64 / 1_000_000.0;
+    let gates = build_chord_gates(&project, 0, 30);
+
+    println!("Title:        {}", project.title);
+    println!("PPQ:          {}", project.ppq);
+    println!("Duration:     {duration_sec:.2}s ({max_tick} ticks)");
+    println!("Tempo Events: {}", project.tempo_map.events().len());
+    println!("Chord Gates:  {} (30ms epsilon)", gates.len());
+    for track in &project.tracks {
+        println!(
+            "  [{}] {} | {:?} | {:?} | {} notes",
+            track.id.0, track.name, track.instrument, track.role, track.notes.len()
+        );
+    }
+
+    if let Some(out) = flag_value(args, "--json") {
+        let json = serde_json::to_string_pretty(&project).expect("serialize SongProject");
+        fs::write(&out, json).expect("write score.json");
+        println!("Exported canonical score to {out}");
+    }
+}
+
+fn cmd_midi_ports() {
+    match list_midi_input_ports() {
+        Ok(ports) if ports.is_empty() => println!("No MIDI input devices detected."),
+        Ok(ports) => {
+            println!("Detected MIDI input devices:");
+            for p in ports {
+                println!("  [{}] {}", p.index, p.name);
+            }
+        }
+        Err(e) => eprintln!("MIDI scan failed: {e}"),
+    }
+}
+
+fn cmd_play(args: &[String]) {
+    let Some(path_str) = args.first() else {
+        print_usage();
+        process::exit(1);
+    };
+    let sf2 = flag_value(args, "--sf2").map(PathBuf::from);
+    let tempo: f64 = flag_value(args, "--tempo")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+
+    let project = MidiIngestor::new()
+        .ingest(&IngestionSource::MidiFile(PathBuf::from(path_str)))
+        .unwrap_or_else(|e| {
+            eprintln!("Ingestion failed: {e}");
+            process::exit(1);
+        });
 
     let max_tick = project
         .tracks
@@ -37,30 +125,108 @@ fn main() {
         .max()
         .unwrap_or(0);
 
-    let duration_sec = project.tempo_map.tick_to_us(max_tick) as f64 / 1_000_000.0;
-    let gates = build_chord_gates(&project, 0, 30);
+    let (engine, mut audio) = AudioEngine::start(sf2.as_deref()).unwrap_or_else(|e| {
+        eprintln!("Audio startup failed: {e}");
+        process::exit(1);
+    });
+    println!(
+        "Audio: {} @ {} Hz | Playing '{}' at {:.2}x",
+        engine.device_name(),
+        engine.sample_rate(),
+        project.title,
+        tempo
+    );
 
-    println!("Title:        {}", project.title);
-    println!("PPQ:          {}", project.ppq);
-    println!("Duration:     {duration_sec:.2}s ({max_tick} ticks)");
-    println!("Tempo Events: {}", project.tempo_map.events().len());
-    println!("Chord Gates:  {} (30ms epsilon)", gates.len());
-    println!("Tracks ({}):", project.tracks.len());
+    let mut ctrl = LessonController::new(project, LessonMode::Demo);
+    ctrl.set_tempo_multiplier(tempo);
+    ctrl.play();
 
-    for track in &project.tracks {
-        println!(
-            "  [{}] {} | {:?} | {:?} | {} notes",
-            track.id.0,
-            track.name,
-            track.instrument,
-            track.role,
-            track.notes.len()
-        );
+    let mut last = Instant::now();
+    loop {
+        let now = Instant::now();
+        let delta_us = now.duration_since(last).as_micros() as u64;
+        last = now;
+
+        let step = ctrl.step(delta_us);
+        for ev in step.auto_play_events {
+            match ev {
+                AutoPlayEvent::NoteOn {
+                    track_id,
+                    pitch,
+                    velocity,
+                } => {
+                    audio.send(AudioCommand::NoteOn {
+                        channel: (track_id.0 % 16) as u8,
+                        pitch,
+                        velocity,
+                    });
+                }
+                AutoPlayEvent::NoteOff { track_id, pitch } => {
+                    audio.send(AudioCommand::NoteOff {
+                        channel: (track_id.0 % 16) as u8,
+                        pitch,
+                    });
+                }
+                AutoPlayEvent::AllNotesOff => {
+                    audio.send(AudioCommand::AllNotesOff);
+                }
+            }
+        }
+
+        if step.current_tick > max_tick + 960 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 
-    if let Some(out_path) = json_out {
-        let json = serde_json::to_string_pretty(&project).expect("serialize SongProject");
-        fs::write(&out_path, json).expect("write score.json");
-        println!("Exported canonical score to {}", out_path.display());
+    // Let the final chord tail ring out cleanly
+    thread::sleep(Duration::from_millis(800));
+}
+
+fn cmd_midi_jam(args: &[String]) {
+    let Some(port_index) = args.first().and_then(|s| s.parse::<usize>().ok()) else {
+        print_usage();
+        process::exit(1);
+    };
+    let sf2 = flag_value(args, "--sf2").map(PathBuf::from);
+    let (engine, mut audio) = AudioEngine::start(sf2.as_deref()).unwrap_or_else(|e| {
+        eprintln!("Audio startup failed: {e}");
+        process::exit(1);
+    });
+
+    let adapter = MidiHardwareAdapter::connect(DeviceId(1), port_index, move |event| match event.action
+    {
+        InputAction::NoteOn {
+            pitch,
+            velocity,
+            channel,
+        } => {
+            audio.send(AudioCommand::NoteOn {
+                channel,
+                pitch,
+                velocity,
+            });
+        }
+        InputAction::NoteOff { pitch, channel } => {
+            audio.send(AudioCommand::NoteOff { channel, pitch });
+        }
+        InputAction::Control(ControlChange::SustainPedal(down)) => {
+            audio.send(AudioCommand::SustainPedal { channel: 0, down });
+        }
+        _ => {}
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("MIDI connect failed: {e}");
+        process::exit(1);
+    });
+
+    println!(
+        "Live MIDI Jam | Input: '{}' -> Audio: {} @ {} Hz (Press Ctrl+C to quit)",
+        adapter.port_name,
+        engine.device_name(),
+        engine.sample_rate()
+    );
+    loop {
+        thread::sleep(Duration::from_secs(1));
     }
 }

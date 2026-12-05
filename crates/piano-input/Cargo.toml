@@ -1,0 +1,10 @@
+[package]
+name = "piano-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+piano-core = { path = "../piano-core" }
+midir.workspace = true
+thiserror.workspace = true
