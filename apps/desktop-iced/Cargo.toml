@@ -1,0 +1,14 @@
+[package]
+name = "desktop-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+piano-core = { path = "../../crates/piano-core" }
+piano-ingest = { path = "../../crates/piano-ingest" }
+piano-audio = { path = "../../crates/piano-audio" }
+piano-input = { path = "../../crates/piano-input" }
+piano-render = { path = "../../crates/piano-render" }
+iced.workspace = true
+rfd.workspace = true

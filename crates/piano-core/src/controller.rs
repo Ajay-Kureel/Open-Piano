@@ -339,4 +339,16 @@ impl LessonController {
 
         self.last_dispatched_tick = Some(new_tick);
     }
+
+    pub fn is_playing(&self) -> bool {
+        self.clock.is_playing()
+    }
+
+    pub fn tempo_multiplier(&self) -> f64 {
+        self.clock.tempo_multiplier()
+    }
+
+    pub fn global_octave_shift(&self) -> i8 {
+        self.global_octave_shift
+    }
 }
