@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/piano-core",
     "crates/piano-ingest",
-    "apps/piano-cli", "crates/piano-audio", "crates/piano-input", "crates/piano-render", "apps/desktop-iced",
+    "apps/piano-cli", "crates/piano-audio", "crates/piano-input", "crates/piano-render", "apps/desktop-iced", "crates/piano-storage",
 ]
 
 [workspace.package]
@@ -26,3 +26,5 @@ symphonia = { version = "0.5", features = ["all"] }
 rustfft = "6"
 stem-splitter-core = "1.2"
 basic-pitch-rs = "0.1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+directories = "6"

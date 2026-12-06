@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Instant;
 
 use iced::keyboard;
-use iced::widget::{button, canvas, column, container, row, slider, text, text_input};
+use iced::widget::{button, canvas, column, container, row, scrollable, slider, text, text_input};
 use iced::window;
 use iced::{Alignment, Element, Length, Size, Subscription, Theme};
 use piano_audio::backend::{FallbackPianoBackend, SoundFontBackend};
@@ -19,16 +19,18 @@ use piano_audio::profiler::SampleProfile;
 use piano_audio::sampler::{CustomSamplerBackend, SamplerAdsr};
 use piano_core::controller::{AutoPlayEvent, LessonController};
 use piano_core::policy::{LessonMode, NoteFeedback};
+use piano_core::practice::{SectionLoop, song_end_tick};
 use piano_core::score::{
     Hand, InstrumentProfile, NoteEvent, SongProject, TimeSignature, Track, TrackRole,
 };
 use piano_core::tempo::TempoMap;
-use piano_core::types::{MidiPitch, NoteId, TrackId, Velocity};
+use piano_core::types::{MidiPitch, NoteId, Tick, TrackId, Velocity};
 use piano_ingest::{IngestRouter, IngestionSource, TranscribeMode};
 use piano_input::qwerty::{QwertyAdapter, TwoRowPianoMap};
 use piano_input::types::{ControlChange, DeviceId, InputAction};
 use piano_render::keyboard::{KeyboardRange, pitch_name_with_octave};
 use piano_render::stage::StageConfig;
+use piano_storage::{SongLibrary, SongSummary};
 
 use crate::keymap::iced_physical_to_piano;
 use crate::stage_view::{PianoStageProgram, StageMessage};
@@ -41,7 +43,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .theme(Theme::Dark)
         .window(window::Settings {
-            size: Size::new(1320.0, 820.0),
+            size: Size::new(1360.0, 840.0),
             ..Default::default()
         })
         .run()
@@ -91,10 +93,20 @@ enum Message {
     SetReleaseMs(f32),
     // Phase 4: Audio Song & YouTube Importer
     ToggleImportDrawer,
+    SetTranscribeMode(TranscribeMode),
     ImportAudioSongDialog,
     YouTubeUrlChanged(String),
     ImportYouTubeUrl,
-    SetTranscribeMode(TranscribeMode),
+    // Phase 5: Timeline Scrubber, A-B Loop & SQLite Library
+    SeekTick(f64),
+    SetLoopA,
+    SetLoopB,
+    ToggleLoopEnabled,
+    ClearLoop,
+    ToggleLibraryDrawer,
+    SaveCurrentToLibrary,
+    LoadLibrarySong(i64),
+    DeleteLibrarySong(i64),
 }
 
 struct App {
@@ -120,22 +132,45 @@ struct App {
     sampler_adsr: SamplerAdsr,
     // Phase 4 Audio / YouTube Import state
     show_import_drawer: bool,
+    transcribe_mode: TranscribeMode,
     youtube_url_draft: String,
+    pending_import_kind: String,
     ingest_rx: Option<Receiver<IngestWorkerEvent>>,
     ingest_progress: Option<(f32, String)>,
-    transcribe_mode: TranscribeMode,
+    // Phase 5 Practice & Persistence state
+    library: Option<SongLibrary>,
+    library_songs: Vec<SongSummary>,
+    active_song_id: Option<i64>,
+    show_library_drawer: bool,
+    section_loop: SectionLoop,
+    song_end_tick: Tick,
+    session_best_streak: u32,
+    session_recorded_notes: u32,
 }
 
 impl App {
     fn boot() -> Self {
         let ingest_router = Arc::new(IngestRouter::default_router());
         let project = load_initial_project(&ingest_router);
+        let end_tick = song_end_tick(&project);
+
         let (audio_engine, audio_handle, audio_status) = match AudioEngine::start(None) {
             Ok((eng, handle)) => {
                 let status = format!("{} @ {} Hz", eng.device_name(), eng.sample_rate());
                 (Some(eng), Some(handle), status)
             }
             Err(err) => (None, None, format!("Audio offline: {err}")),
+        };
+
+        let (library, library_songs) = match SongLibrary::open_default() {
+            Ok(lib) => {
+                let songs = lib.list_songs().unwrap_or_default();
+                (Some(lib), songs)
+            }
+            Err(err) => {
+                eprintln!("[piano-storage] failed to open SQLite library: {err}");
+                (None, Vec::new())
+            }
         };
 
         Self {
@@ -148,7 +183,7 @@ impl App {
             auto_held: [false; 128],
             last_frame: Instant::now(),
             is_holding: false,
-            last_feedback: "Ready — Import a Song, YouTube URL, MIDI, Notes, or Custom Tone".into(),
+            last_feedback: "Ready — Press Play, open Library, or import any Song / MIDI".into(),
             stage_config: StageConfig::default(),
             audio_status,
             show_notes_drawer: false,
@@ -159,10 +194,19 @@ impl App {
             sampler_loop_sustain: false,
             sampler_adsr: SamplerAdsr::default(),
             show_import_drawer: false,
+            transcribe_mode: TranscribeMode::FullSongAiCover,
             youtube_url_draft: String::new(),
+            pending_import_kind: "AI Cover".into(),
             ingest_rx: None,
             ingest_progress: None,
-            transcribe_mode: TranscribeMode::FullSongAiCover,
+            library,
+            library_songs,
+            active_song_id: None,
+            show_library_drawer: false,
+            section_loop: SectionLoop::new(),
+            song_end_tick: end_tick,
+            session_best_streak: 0,
+            session_recorded_notes: 0,
         }
     }
 
@@ -197,9 +241,21 @@ impl App {
                 for fb in step.feedback {
                     self.record_feedback_text(fb);
                 }
+
+                // Track peak streak during live play
+                self.session_best_streak = self
+                    .session_best_streak
+                    .max(self.controller.stats().current_streak);
+                // A-B Section Loop wrap
+                if self.controller.is_playing()
+                    && let Some(loop_start) = self.section_loop.should_wrap(self.controller.current_tick())
+                {
+                    let stop = self.controller.seek(loop_start);
+                    self.dispatch_autoplay(stop);
+                    self.is_holding = false;
+                }
             }
             Message::Keyboard(ev) => {
-                // Suspend QWERTY piano while typing inside Paste Notes or Import URL drawers
                 if self.show_notes_drawer || self.show_import_drawer {
                     return;
                 }
@@ -238,13 +294,20 @@ impl App {
                     let stop = self.controller.pause();
                     self.dispatch_autoplay(stop);
                     self.is_holding = false;
+                    self.commit_practice_stats();
                 } else {
                     self.last_frame = Instant::now();
                     self.controller.play();
                 }
             }
             Message::Restart => {
-                let stop = self.controller.seek(0);
+                self.commit_practice_stats();
+                let target = if self.section_loop.is_enabled() {
+                    self.section_loop.point_a().unwrap_or(0)
+                } else {
+                    0
+                };
+                let stop = self.controller.seek(target);
                 self.dispatch_autoplay(stop);
                 self.is_holding = false;
             }
@@ -277,7 +340,7 @@ impl App {
                     .add_filter("MIDI Files", &["mid", "midi"])
                     .pick_file()
                 {
-                    self.load_source_sync(IngestionSource::MidiFile(path));
+                    self.load_source_sync(IngestionSource::MidiFile(path), "MIDI");
                 }
                 self.last_frame = Instant::now();
             }
@@ -286,6 +349,7 @@ impl App {
                 if self.show_notes_drawer {
                     self.show_tone_drawer = false;
                     self.show_import_drawer = false;
+                    self.show_library_drawer = false;
                     let stop = self.controller.pause();
                     self.dispatch_autoplay(stop);
                 }
@@ -295,7 +359,7 @@ impl App {
             }
             Message::LoadTextNotes => {
                 let source = IngestionSource::TextNotes(self.notes_draft.clone());
-                if self.load_source_sync(source) {
+                if self.load_source_sync(source, "Notes") {
                     self.show_notes_drawer = false;
                 }
             }
@@ -323,6 +387,7 @@ impl App {
                 if self.show_tone_drawer {
                     self.show_notes_drawer = false;
                     self.show_import_drawer = false;
+                    self.show_library_drawer = false;
                 }
             }
             Message::UseBuiltInPiano => {
@@ -435,7 +500,11 @@ impl App {
                 if self.show_import_drawer {
                     self.show_notes_drawer = false;
                     self.show_tone_drawer = false;
+                    self.show_library_drawer = false;
                 }
+            }
+            Message::SetTranscribeMode(mode) => {
+                self.transcribe_mode = mode;
             }
             Message::ImportAudioSongDialog => {
                 if self.ingest_rx.is_some() {
@@ -449,7 +518,17 @@ impl App {
                     .add_filter("Audio Songs", &["mp3", "wav", "flac", "ogg", "m4a"])
                     .pick_file()
                 {
-                    self.start_background_ingest(IngestionSource::AudioFile { path, mode: self.transcribe_mode });
+                    let kind = match self.transcribe_mode {
+                        TranscribeMode::FullSongAiCover => "AI Cover",
+                        TranscribeMode::SoloInstrumentFast => "Solo AI",
+                    };
+                    self.start_background_ingest(
+                        IngestionSource::AudioFile {
+                            path,
+                            mode: self.transcribe_mode,
+                        },
+                        kind,
+                    );
                 }
                 self.last_frame = Instant::now();
             }
@@ -467,17 +546,134 @@ impl App {
                 }
                 let stop = self.controller.pause();
                 self.dispatch_autoplay(stop);
-                self.start_background_ingest(IngestionSource::YouTubeUrl { url, mode: self.transcribe_mode });
+                let kind = match self.transcribe_mode {
+                    TranscribeMode::FullSongAiCover => "YT AI Cover",
+                    TranscribeMode::SoloInstrumentFast => "YT Solo AI",
+                };
+                self.start_background_ingest(
+                    IngestionSource::YouTubeUrl {
+                        url,
+                        mode: self.transcribe_mode,
+                    },
+                    kind,
+                );
             }
-            Message::SetTranscribeMode(mode) => {
-                self.transcribe_mode = mode;
+            // Phase 5: Timeline Scrubber, A-B Loop & Song Library
+            Message::SeekTick(tick_f64) => {
+                let tick = tick_f64.max(0.0).round() as Tick;
+                let stop = self.controller.seek(tick);
+                self.dispatch_autoplay(stop);
+                self.is_holding = false;
+            }
+            Message::SetLoopA => {
+                let cur = self.controller.current_tick();
+                self.section_loop.set_a(cur);
+                self.last_feedback = format!(
+                    "Loop point A set at {}",
+                    format_tick_mmss(self.controller.project(), cur)
+                );
+            }
+            Message::SetLoopB => {
+                let cur = self.controller.current_tick();
+                self.section_loop.set_b(cur);
+                if let (Some(a), Some(b)) = (self.section_loop.point_a(), self.section_loop.point_b()) {
+                    self.last_feedback = format!(
+                        "A-B Loop active: {} -> {}",
+                        format_tick_mmss(self.controller.project(), a),
+                        format_tick_mmss(self.controller.project(), b)
+                    );
+                }
+            }
+            Message::ToggleLoopEnabled => {
+                self.section_loop.toggle();
+            }
+            Message::ClearLoop => {
+                self.section_loop.clear();
+                self.last_feedback = "A-B Loop cleared".into();
+            }
+            Message::ToggleLibraryDrawer => {
+                self.show_library_drawer = !self.show_library_drawer;
+                if self.show_library_drawer {
+                    self.show_notes_drawer = false;
+                    self.show_tone_drawer = false;
+                    self.show_import_drawer = false;
+                    self.refresh_library_list();
+                }
+            }
+            Message::SaveCurrentToLibrary => {
+                if let Some(lib) = &self.library {
+                    match lib.save_project(self.controller.project(), "Saved") {
+                        Ok(id) => {
+                            self.active_song_id = Some(id);
+                            self.refresh_library_list();
+                            self.last_feedback = format!(
+                                "Saved '{}' to Library",
+                                self.controller.project().title
+                            );
+                        }
+                        Err(err) => {
+                            self.last_feedback = format!("Library save error: {err}");
+                        }
+                    }
+                }
+            }
+            Message::LoadLibrarySong(id) => {
+                let loaded = self.library.as_ref().map(|lib| lib.load_project(id));
+                match loaded {
+                    Some(Ok(project)) => {
+                        self.install_project(project, Some(id));
+                        self.show_library_drawer = false;
+                    }
+                    Some(Err(err)) => {
+                        self.last_feedback = format!("Library load error: {err}");
+                    }
+                    None => {}
+                }
+            }
+            Message::DeleteLibrarySong(id) => {
+                if let Some(lib) = &self.library
+                    && let Err(err) = lib.delete_song(id)
+                {
+                    self.last_feedback = format!("Delete failed: {err}");
+                }
+                if self.active_song_id == Some(id) {
+                    self.active_song_id = None;
+                }
+                self.refresh_library_list();
             }
         }
     }
 
-    fn start_background_ingest(&mut self, source: IngestionSource) {
+    fn refresh_library_list(&mut self) {
+        if let Some(lib) = &self.library {
+            self.library_songs = lib.list_songs().unwrap_or_default();
+        }
+    }
+
+    fn commit_practice_stats(&mut self) {
+        let Some(song_id) = self.active_song_id else {
+            return;
+        };
+        let stats = self.controller.stats();
+        let total = stats.hits + stats.misses;
+        if total == 0 || total == self.session_recorded_notes {
+            return;
+        }
+        let acc = f64::from(stats.accuracy_percent());
+        let streak = self.session_best_streak.max(stats.current_streak);
+
+        if let Some(lib) = &self.library
+            && lib.record_practice(song_id, acc, streak).is_ok()
+        {
+            self.session_recorded_notes = total;
+            self.refresh_library_list();
+        }
+    }
+
+    fn start_background_ingest(&mut self, source: IngestionSource, kind: &str) {
         let (tx, rx) = mpsc::channel();
         let router = Arc::clone(&self.ingest_router);
+        self.pending_import_kind = kind.to_string();
         self.ingest_rx = Some(rx);
         self.ingest_progress = Some((0.05, "Starting ingestion...".into()));
         self.last_feedback = "Transcribing song in background...".into();
@@ -524,7 +720,12 @@ impl App {
             self.ingest_progress = None;
             match res {
                 Ok(project) => {
-                    self.install_project(project);
+                    let saved_id = self
+                        .library
+                        .as_ref()
+                        .and_then(|lib| lib.save_project(&project, &self.pending_import_kind).ok());
+                    self.install_project(project, saved_id);
+                    self.refresh_library_list();
                     self.show_import_drawer = false;
                 }
                 Err(err) => {
@@ -558,26 +759,45 @@ impl App {
         }
     }
 
-    fn install_project(&mut self, project: SongProject) {
+    fn install_project(&mut self, project: SongProject, library_id: Option<i64>) {
+        self.commit_practice_stats();
+
         let mode = self.controller.mode();
         let tempo = self.controller.tempo_multiplier();
         let title = project.title.clone();
         let track_count = project.tracks.len();
         let note_count: usize = project.tracks.iter().map(|t| t.notes.len()).sum();
+        let end_tick = song_end_tick(&project);
 
         self.dispatch_autoplay(vec![AutoPlayEvent::AllNotesOff]);
         self.controller = LessonController::new(project, mode);
         self.controller.set_tempo_multiplier(tempo);
+        self.song_end_tick = end_tick;
+        self.section_loop.clear();
+        self.active_song_id = library_id;
+        self.session_best_streak = 0;
+        self.session_recorded_notes = 0;
         self.is_holding = false;
         self.last_frame = Instant::now();
+
+        let cached_tag = if library_id.is_some() {
+            " | Saved to Library"
+        } else {
+            ""
+        };
         self.last_feedback =
-            format!("Loaded '{title}' ({track_count} track(s), {note_count} notes)");
+            format!("Loaded '{title}' ({track_count} track(s), {note_count} notes){cached_tag}");
     }
 
-    fn load_source_sync(&mut self, source: IngestionSource) -> bool {
+    fn load_source_sync(&mut self, source: IngestionSource, kind: &str) -> bool {
         match self.ingest_router.ingest(&source) {
             Ok(project) => {
-                self.install_project(project);
+                let saved_id = self
+                    .library
+                    .as_ref()
+                    .and_then(|lib| lib.save_project(&project, kind).ok());
+                self.install_project(project, saved_id);
+                self.refresh_library_list();
                 true
             }
             Err(err) => {
@@ -720,8 +940,8 @@ impl App {
                 mode_btn("Wait", LessonMode::Wait),
                 text(format!("Speed {:.0}%", tempo * 100.0)).size(12),
                 slider(0.25..=2.0, tempo, Message::SetTempo)
-                    .step(0.05_f32)
-                    .width(90),
+                    .step(0.05)
+                    .width(85),
                 button(text("Oct -").size(12))
                     .style(button::secondary)
                     .on_press(Message::ShiftOctave(-1)),
@@ -739,6 +959,13 @@ impl App {
                 )
                 .style(button::secondary)
                 .on_press(Message::ToggleFull88),
+                button(text(format!("Library ({})", self.library_songs.len())).size(12))
+                    .style(if self.show_library_drawer {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::ToggleLibraryDrawer),
                 button(text("Open MIDI").size(12))
                     .style(button::secondary)
                     .on_press(Message::OpenMidiDialog),
@@ -768,6 +995,68 @@ impl App {
             .align_y(Alignment::Center),
         )
         .padding([8, 10])
+        .width(Length::Fill);
+
+        // Timeline scrubber + A-B Section Loop bar
+        let max_tick = self.song_end_tick.max(480);
+        let cur_tick = self.controller.current_tick().min(max_tick);
+        let cur_time = format_tick_mmss(self.controller.project(), cur_tick);
+        let end_time = format_tick_mmss(self.controller.project(), max_tick);
+
+        let a_label = match self.section_loop.point_a() {
+            Some(a) => format!("A: {}", format_tick_mmss(self.controller.project(), a)),
+            None => "Set A".into(),
+        };
+        let b_label = match self.section_loop.point_b() {
+            Some(b) => format!("B: {}", format_tick_mmss(self.controller.project(), b)),
+            None => "Set B".into(),
+        };
+
+        let timeline_bar = container(
+            row![
+                text(format!("{cur_time} / {end_time}")).size(12),
+                slider(0.0..=(max_tick as f64), cur_tick as f64, Message::SeekTick)
+                    .step(120.0)
+                    .width(Length::Fill),
+                button(text(a_label).size(12))
+                    .style(if self.section_loop.point_a().is_some() {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::SetLoopA),
+                button(text(b_label).size(12))
+                    .style(if self.section_loop.point_b().is_some() {
+                        button::primary
+                    } else {
+                        button::secondary
+                    })
+                    .on_press(Message::SetLoopB),
+                button(
+                    text(if self.section_loop.is_enabled() {
+                        "Loop: ON"
+                    } else {
+                        "Loop: OFF"
+                    })
+                    .size(12)
+                )
+                .style(if self.section_loop.is_enabled() {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press_maybe(self.section_loop.is_ready().then_some(Message::ToggleLoopEnabled)),
+                button(text("Clear").size(12))
+                    .style(button::secondary)
+                    .on_press_maybe(
+                        (self.section_loop.point_a().is_some() || self.section_loop.point_b().is_some())
+                            .then_some(Message::ClearLoop)
+                    ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 12])
         .width(Length::Fill);
 
         let mut track_row = row![text("Tracks:").size(12)]
@@ -826,8 +1115,76 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let mut layout = column![transport_bar, status_bar];
-        
+        let mut layout = column![transport_bar, timeline_bar, status_bar];
+
+        if self.show_library_drawer {
+            let header = row![
+                text(format!(
+                    "Saved Song Library ({} tracks) — Imported covers & MIDI files are cached here automatically",
+                    self.library_songs.len()
+                ))
+                .size(12),
+                button(text("Save Current Song").size(12))
+                    .style(button::primary)
+                    .on_press(Message::SaveCurrentToLibrary),
+                button(text("Close").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::ToggleLibraryDrawer),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            let mut songs_list = column![].spacing(4);
+            if self.library_songs.is_empty() {
+                songs_list = songs_list.push(
+                    text("No saved songs yet. Click 'Save Current Song' or import a MIDI / Audio / YouTube track.")
+                        .size(12),
+                );
+            } else {
+                for song in &self.library_songs {
+                    let is_active = self.active_song_id == Some(song.id);
+                    let mins = (song.duration_secs as u64) / 60;
+                    let secs = (song.duration_secs as u64) % 60;
+                    let meta = format!(
+                        "[{}]  {}  |  {} notes  |  {:02}:{:02}  |  Best: {:.0}%  Streak: {}  Plays: {}",
+                        song.source_kind,
+                        song.title,
+                        song.note_count,
+                        mins,
+                        secs,
+                        song.best_accuracy,
+                        song.best_streak,
+                        song.play_count
+                    );
+                    songs_list = songs_list.push(
+                        row![
+                            button(text(if is_active { "Reload" } else { "Load" }).size(12))
+                                .style(if is_active {
+                                    button::primary
+                                } else {
+                                    button::secondary
+                                })
+                                .on_press(Message::LoadLibrarySong(song.id)),
+                            text(meta).size(12).width(Length::Fill),
+                            button(text("Delete").size(12))
+                                .style(button::danger)
+                                .on_press(Message::DeleteLibrarySong(song.id)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+
+            let drawer = container(
+                column![header, scrollable(songs_list).height(Length::Fixed(150.0))].spacing(6),
+            )
+            .padding([6, 12])
+            .width(Length::Fill);
+
+            layout = layout.push(drawer);
+        }
+
         if self.show_import_drawer || is_importing {
             let mode_row = row![
                 text("Engine:").size(12),
@@ -852,6 +1209,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+
             let mut import_controls = row![
                 button(text("Import Audio File (MP3/WAV/FLAC/OGG/M4A)").size(12))
                     .style(button::primary)
@@ -1020,6 +1378,13 @@ impl App {
             .height(Length::Fill)
             .into()
     }
+}
+
+fn format_tick_mmss(project: &SongProject, tick: Tick) -> String {
+    let total_secs = project.tempo_map.tick_to_us(tick) / 1_000_000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
 }
 
 fn load_initial_project(router: &IngestRouter) -> SongProject {

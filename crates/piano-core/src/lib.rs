@@ -5,7 +5,7 @@ pub mod policy;
 pub mod score;
 pub mod tempo;
 pub mod types;
-
+pub mod practice;
 #[cfg(test)]
 mod tests {
     use crate::chord::build_chord_gates;

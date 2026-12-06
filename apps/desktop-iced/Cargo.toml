@@ -10,5 +10,6 @@ piano-ingest = { path = "../../crates/piano-ingest" }
 piano-audio = { path = "../../crates/piano-audio" }
 piano-input = { path = "../../crates/piano-input" }
 piano-render = { path = "../../crates/piano-render" }
+piano-storage = { path = "../../crates/piano-storage" }
 iced.workspace = true
 rfd.workspace = true
