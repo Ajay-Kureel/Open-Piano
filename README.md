@@ -47,3 +47,38 @@ cargo run --release -p piano-cli -- download-model
 
 # 2. Launch the desktop app (always use --release for fast neural inference)
 cargo run --release -p desktop-iced
+
+### CLI Commands
+
+```bash
+# Play a MIDI file live through speakers
+cargo run --release -p piano-cli -- play path/to/song.mid --tempo 0.85
+
+# Convert an audio file, YouTube URL, or notes.txt into a Standard MIDI File (.mid)
+cargo run --release -p piano-cli -- export song.mp3 cover.mid
+cargo run --release -p piano-cli -- export solo_piano.wav solo.mid --solo
+
+# List connected USB/Bluetooth MIDI controllers and jam live
+cargo run --release -p piano-cli -- midi-ports
+cargo run --release -p piano-cli -- midi-jam 0
+```
+
+## Default QWERTY Piano Layout
+
+* **Lower Octave (`C3`–`C4`):** `Z S X D C V G B H N J M ,`
+* **Upper Octave (`C4`–`E5`):** `Q 2 W 3 E R 5 T 6 Y 7 U I 9 O 0 P`
+* **Controls:** `Space` = Sustain Pedal | `-` / `=` = Shift QWERTY Octave
+
+## Text Piano Notes Syntax
+
+Paste directly into **Paste Notes** or save as a `.txt` file:
+
+```text
+TITLE: Fur Elise Intro; BPM: 105;
+RH: E5:0.5 D#5:0.5 E5:0.5 D#5:0.5 E5:0.5 B4:0.5 D5:0.5 C5:0.5 A4:1.5 R:0.5 C4:0.5 E4:0.5 A4:0.5 B4:1.5;
+LH: R:4 [A2 E3 A3]:1.5 R:2 [E2 E3 G#3]:1.5
+```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
