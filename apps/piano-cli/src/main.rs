@@ -16,7 +16,9 @@ use piano_input::midi_hw::{MidiHardwareAdapter, list_midi_input_ports};
 use piano_input::types::{ControlChange, DeviceId, InputAction};
 use std::io::{self, Write};
 use piano_ingest::stems::{DEFAULT_STEM_MODEL, prefetch_htdemucs_model};
-
+use piano_ingest::IngestRouter;
+use piano_ingest::TranscribeMode;
+use piano_ingest::midi_export::export_project_to_midi_file;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -30,8 +32,10 @@ fn main() {
         "play" => cmd_play(&args[2..]),
         "midi-jam" => cmd_midi_jam(&args[2..]),
         "download-model" => cmd_download_model(),
+        "export" => cmd_export(&args[2..]),
         _ => {
             print_usage();
+            eprintln!("  piano-cli export <song.mp3|url|notes.txt|in.mid> <out.mid> [--solo]");
             process::exit(1);
         }
     }
@@ -257,4 +261,65 @@ fn cmd_download_model() {
             process::exit(1);
         }
     }
+}
+
+
+fn cmd_export(args: &[String]) {
+    if args.len() < 2 {
+        print_usage();
+        process::exit(1);
+    }
+    let input = &args[0];
+    let out_path = PathBuf::from(&args[1]);
+    let mode = if args.iter().any(|a| a == "--solo") {
+        TranscribeMode::SoloInstrumentFast
+    } else {
+        TranscribeMode::FullSongAiCover
+    };
+
+    let source = if input.starts_with("http://") || input.starts_with("https://") {
+        IngestionSource::YouTubeUrl {
+            url: input.clone(),
+            mode,
+        }
+    } else {
+        let path = PathBuf::from(input);
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mid" | "midi") => IngestionSource::MidiFile(path),
+            Some("txt") => {
+                let text = fs::read_to_string(&path).unwrap_or_else(|e| {
+                    eprintln!("Failed to read notes file: {e}");
+                    process::exit(1);
+                });
+                IngestionSource::TextNotes(text)
+            }
+            _ => IngestionSource::AudioFile { path, mode },
+        }
+    };
+
+    let router = IngestRouter::default_router();
+    let project = router
+        .ingest_with_progress(&source, &mut |frac, stage| {
+            println!("[{:3.0}%] {stage}", frac * 100.0);
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Ingestion failed: {e}");
+            process::exit(1);
+        });
+
+    export_project_to_midi_file(&project, &out_path, 0).unwrap_or_else(|e| {
+        eprintln!("MIDI export failed: {e}");
+        process::exit(1);
+    });
+    println!(
+        "Exported '{}' ({} tracks) -> {}",
+        project.title,
+        project.tracks.len(),
+        out_path.display()
+    );
 }

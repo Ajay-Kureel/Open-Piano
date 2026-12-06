@@ -32,3 +32,16 @@ rustc-ice-*.txt
 # OS generated files
 .DS_Store
 Thumbs.db
+
+
+/target
+
+# Local test assets & scratch databases
+*.wav
+*.mp3
+*.m4a
+*.sf2
+*.db
+*.db-wal
+*.db-shm
+.open-piano-data/

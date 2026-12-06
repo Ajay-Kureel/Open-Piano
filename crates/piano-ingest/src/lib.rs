@@ -6,6 +6,7 @@ pub mod stems;
 pub mod transcriber;
 pub mod youtube;
 pub mod extractor;
+pub mod midi_export;
 use std::path::PathBuf;
 use std::sync::Arc;
 

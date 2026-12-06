@@ -31,7 +31,7 @@ use piano_input::types::{ControlChange, DeviceId, InputAction};
 use piano_render::keyboard::{KeyboardRange, pitch_name_with_octave};
 use piano_render::stage::StageConfig;
 use piano_storage::{SongLibrary, SongSummary};
-
+use piano_ingest::midi_export::{export_project_to_midi_file, sanitize_midi_filename};
 use crate::keymap::iced_physical_to_piano;
 use crate::stage_view::{PianoStageProgram, StageMessage};
 
@@ -76,6 +76,7 @@ enum Message {
     ShiftOctave(i8),
     ToggleFull88,
     OpenMidiDialog,
+    ExportMidiDialog,
     ToggleNotesDrawer,
     NotesDraftChanged(String),
     LoadTextNotes,
@@ -641,6 +642,33 @@ impl App {
                 }
                 self.refresh_library_list();
             }
+
+            Message::ExportMidiDialog => {
+                let stop = self.controller.pause();
+                self.dispatch_autoplay(stop);
+
+                let default_name = sanitize_midi_filename(&self.controller.project().title);
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export Standard MIDI File (.mid)")
+                    .set_file_name(&default_name)
+                    .add_filter("MIDI Files", &["mid"])
+                    .save_file()
+                {
+                    match export_project_to_midi_file(
+                        self.controller.project(),
+                        &path,
+                        self.controller.global_octave_shift(),
+                    ) {
+                        Ok(()) => {
+                            self.last_feedback = format!("Exported MIDI to {}", path.display());
+                        }
+                        Err(err) => {
+                            self.last_feedback = format!("MIDI export failed: {err}");
+                        }
+                    }
+                }
+                self.last_frame = Instant::now();
+            }
         }
     }
 
@@ -969,6 +997,9 @@ impl App {
                 button(text("Open MIDI").size(12))
                     .style(button::secondary)
                     .on_press(Message::OpenMidiDialog),
+                button(text("Export MIDI").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::ExportMidiDialog),
                 button(text("Import Song / YT").size(12))
                     .style(if self.show_import_drawer || is_importing {
                         button::primary
