@@ -1,5 +1,5 @@
 # Open Piano
-
+![Open Piano Stage](assets/stage.png)
 An open-source, 100% pure-Rust AI piano learning studio and polyphonic sampler. Turn MIDI files, typed piano notation, local audio tracks, or YouTube links into interactive two-hand falling-note piano lessons—with zero Python runtime required.
 
 ## Highlights
