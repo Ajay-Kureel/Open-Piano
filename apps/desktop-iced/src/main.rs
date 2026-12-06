@@ -831,7 +831,7 @@ impl App {
         if self.show_import_drawer || is_importing {
             let mode_row = row![
                 text("Engine:").size(12),
-                button(text("Full Song -> Piano Cover (AI Stems)").size(12))
+                button(text("Full Song -> Piano Cover (HTDemucs + Basic Pitch)").size(12))
                     .style(if self.transcribe_mode == TranscribeMode::FullSongAiCover {
                         button::primary
                     } else {
@@ -840,7 +840,7 @@ impl App {
                     .on_press_maybe((!is_importing).then_some(Message::SetTranscribeMode(
                         TranscribeMode::FullSongAiCover
                     ))),
-                button(text("Solo Instrument (Fast)").size(12))
+                button(text("Solo Instrument (Fast Basic Pitch)").size(12))
                     .style(if self.transcribe_mode == TranscribeMode::SoloInstrumentFast {
                         button::primary
                     } else {

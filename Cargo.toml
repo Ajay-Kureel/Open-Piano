@@ -25,3 +25,4 @@ rfd = "0.17"
 symphonia = { version = "0.5", features = ["all"] }
 rustfft = "6"
 stem-splitter-core = "1.2"
+basic-pitch-rs = "0.1"

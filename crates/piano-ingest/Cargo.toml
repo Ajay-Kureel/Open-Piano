@@ -11,3 +11,4 @@ symphonia.workspace = true
 rustfft.workspace = true
 stem-splitter-core.workspace = true
 thiserror.workspace = true
+basic-pitch-rs.workspace = true

@@ -6,7 +6,6 @@ use piano_core::types::{MidiPitch, NoteId, Tick, TrackId, Velocity};
 
 pub const ARRANGER_PPQ: u16 = 480;
 
-// Krumhansl-Schmuckler major and minor pitch-class key profiles
 const MAJOR_PROFILE: [f64; 12] = [
     6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
 ];
@@ -35,7 +34,7 @@ pub struct StemNoteBundle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetectedKey {
-    pub tonic: u8, // 0 = C, 1 = C#, ..., 11 = B
+    pub tonic: u8,
     pub is_minor: bool,
 }
 
@@ -75,21 +74,17 @@ impl PianoArranger {
 
         let key = detect_key(&bundle.vocals, &bundle.bass, &bundle.harmony);
 
-        // 1. Clean & arrange Right Hand (lead vocal melody, or upper harmony fallback for instrumentals)
         let melody_source = if bundle.vocals.len() >= 4 || bundle.harmony.is_empty() {
             &bundle.vocals
         } else {
             &bundle.harmony
         };
         let rh_clean = arrange_right_hand(melody_source, key);
-
-        // 2. Clean & arrange Left Hand (bass anchor + sparse in-key harmony within 1-octave span)
         let lh_clean = arrange_left_hand(&bundle.bass, &bundle.harmony, &rh_clean, key);
 
-        // 3. Quantize both hands onto a 1/16th-note musical grid
         let mut next_id = 1u32;
-        let rh_notes = quantize_to_events(&rh_clean, &tempo_map, Hand::Right, &mut next_id);
-        let lh_notes = quantize_to_events(&lh_clean, &tempo_map, Hand::Left, &mut next_id);
+        let rh_notes = convert_to_events(&rh_clean, &tempo_map, Hand::Right, &mut next_id);
+        let lh_notes = convert_to_events(&lh_clean, &tempo_map, Hand::Left, &mut next_id);
 
         let mut tracks = Vec::new();
         let has_both = !rh_notes.is_empty() && !lh_notes.is_empty();
@@ -134,7 +129,6 @@ impl PianoArranger {
     }
 }
 
-/// Estimates tonic and major/minor mode using Krumhansl-Schmuckler pitch-class correlation.
 pub fn detect_key(
     vocals: &[RawStemNote],
     bass: &[RawStemNote],
@@ -206,33 +200,68 @@ fn pearson_shifted(hist: &[f64; 12], profile: &[f64; 12], tonic: usize) -> f64 {
     if denom > 1e-12 { num / denom } else { 0.0 }
 }
 
-/// Cleans vocal/lead notes into a smooth, playable Right Hand melody.
+/// Computes ONE uniform octave shift (in semitones) so the track's median sits in `[target_lo, target_hi]`
+/// without breaking melodic contour across octave boundaries.
+fn compute_uniform_octave_shift(notes: &[RawStemNote], target_lo: i16, target_hi: i16) -> i16 {
+    if notes.is_empty() {
+        return 0;
+    }
+    let mut pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+    pitches.sort_unstable();
+    let median = pitches[pitches.len() / 2] as i16;
+
+    let mut shift = 0i16;
+    while median + shift < target_lo {
+        shift += 12;
+    }
+    while median + shift > target_hi {
+        shift -= 12;
+    }
+    shift
+}
+
+fn shift_pitch_preserving_range(pitch: u8, uniform_shift: i16, min_p: u8, max_p: u8) -> u8 {
+    let mut p = (pitch as i16 + uniform_shift).clamp(21, 108) as u8;
+    while p < min_p {
+        p = p.saturating_add(12);
+    }
+    while p > max_p {
+        p = p.saturating_sub(12);
+    }
+    p
+}
+
+/// Cleans vocal/lead notes into a contour-preserving, playable Right Hand melody.
 fn arrange_right_hand(raw: &[RawStemNote], key: DetectedKey) -> Vec<RawStemNote> {
-    let mut notes: Vec<RawStemNote> = raw
+    // Only filter weak, short out-of-key ghosts so real passing accidentals survive
+    let filtered: Vec<RawStemNote> = raw
         .iter()
         .copied()
         .filter(|n| {
-            // Drop short out-of-key vocal pitch-slide artifacts
-            if !key.contains_pitch(n.pitch) && (n.duration_sec < 0.22 || n.strength < 0.55) {
+            if n.duration_sec < 0.075 {
                 return false;
             }
-            n.duration_sec >= 0.08
+            if !key.contains_pitch(n.pitch) && n.duration_sec < 0.14 && n.strength < 0.40 {
+                return false;
+            }
+            true
         })
+        .collect();
+
+    // Shift whole melody uniformly into comfortable Right-Hand center (C4..=G5), allowing dips down to C3
+    let uniform_shift = compute_uniform_octave_shift(&filtered, 60, 79);
+
+    let mut notes: Vec<RawStemNote> = filtered
+        .into_iter()
         .map(|mut n| {
-            // Fold vocal melody cleanly into Right-Hand piano register (C4..=C7)
-            while n.pitch < 60 {
-                n.pitch += 12;
-            }
-            while n.pitch > 96 {
-                n.pitch -= 12;
-            }
+            n.pitch = shift_pitch_preserving_range(n.pitch, uniform_shift, 48, 96);
             n
         })
         .collect();
 
     notes.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
 
-    // Pass 1: Vibrato & micro-gap merger (absorbs <= 110ms ±1 semitone pitch wobble)
+    // Pass 1: Vibrato & breath-gap smoother
     let mut smoothed: Vec<RawStemNote> = Vec::with_capacity(notes.len());
     for n in notes {
         if let Some(prev) = smoothed.last_mut() {
@@ -240,15 +269,13 @@ fn arrange_right_hand(raw: &[RawStemNote], key: DetectedKey) -> Vec<RawStemNote>
             let gap = n.start_sec - prev_end;
             let pitch_diff = (n.pitch as i16 - prev.pitch as i16).abs();
 
-            // Same pitch separated by tiny breath/dropout -> glue into sustained note
-            if pitch_diff == 0 && gap <= 0.07 {
+            if pitch_diff == 0 && gap <= 0.06 {
                 let new_end = prev_end.max(n.start_sec + n.duration_sec);
                 prev.duration_sec = new_end - prev.start_sec;
                 prev.strength = prev.strength.max(n.strength);
                 continue;
             }
-            // Brief ±1 semitone vibrato wobble right after a stronger pitch -> absorb into prev
-            if pitch_diff == 1 && gap <= 0.05 && n.duration_sec < 0.11 && n.strength <= prev.strength
+            if pitch_diff == 1 && gap <= 0.04 && n.duration_sec < 0.10 && n.strength <= prev.strength
             {
                 let new_end = prev_end.max(n.start_sec + n.duration_sec);
                 prev.duration_sec = new_end - prev.start_sec;
@@ -258,14 +285,15 @@ fn arrange_right_hand(raw: &[RawStemNote], key: DetectedKey) -> Vec<RawStemNote>
         smoothed.push(n);
     }
 
-    // Pass 2: Monophonic skyline (trim overlapping tails so RH stays clean & readable)
+    // Pass 2: Monophonic skyline (keeps strongest/highest lead voice clean)
     let mut skyline: Vec<RawStemNote> = Vec::with_capacity(smoothed.len());
     for n in smoothed {
         if let Some(prev) = skyline.last_mut() {
             let prev_end = prev.start_sec + prev.duration_sec;
-            if (n.start_sec - prev.start_sec).abs() < 0.06 {
-                // Simultaneous notes: keep the stronger/higher lead melody note
-                if n.pitch > prev.pitch || n.strength > prev.strength + 0.15 {
+            if (n.start_sec - prev.start_sec).abs() < 0.055 {
+                if n.strength > prev.strength + 0.12
+                    || (n.pitch > prev.pitch && n.strength >= prev.strength - 0.10)
+                {
                     *prev = n;
                 }
                 continue;
@@ -287,18 +315,17 @@ fn arrange_left_hand(
     rh_melody: &[RawStemNote],
     key: DetectedKey,
 ) -> Vec<RawStemNote> {
-    // 1. Clean monophonic bass roots in C2..=B3 (MIDI 36..=59)
-    let mut bass_clean: Vec<RawStemNote> = bass
+    let bass_filtered: Vec<RawStemNote> = bass
         .iter()
         .copied()
-        .filter(|n| n.duration_sec >= 0.12 && (key.contains_pitch(n.pitch) || n.strength > 0.6))
+        .filter(|n| n.duration_sec >= 0.10 && (key.contains_pitch(n.pitch) || n.strength > 0.50))
+        .collect();
+
+    let bass_shift = compute_uniform_octave_shift(&bass_filtered, 38, 52);
+    let mut bass_clean: Vec<RawStemNote> = bass_filtered
+        .into_iter()
         .map(|mut n| {
-            while n.pitch < 36 {
-                n.pitch += 12;
-            }
-            while n.pitch > 59 {
-                n.pitch -= 12;
-            }
+            n.pitch = shift_pitch_preserving_range(n.pitch, bass_shift, 36, 59);
             n
         })
         .collect();
@@ -308,7 +335,7 @@ fn arrange_left_hand(
     let mut mono_bass: Vec<RawStemNote> = Vec::with_capacity(bass_clean.len());
     for n in bass_clean {
         if let Some(prev) = mono_bass.last_mut() {
-            if (n.start_sec - prev.start_sec).abs() < 0.08 {
+            if (n.start_sec - prev.start_sec).abs() < 0.07 {
                 if n.strength > prev.strength {
                     *prev = n;
                 }
@@ -322,18 +349,17 @@ fn arrange_left_hand(
         mono_bass.push(n);
     }
 
-    // 2. Select at most 1–2 clean in-key harmony tones per onset within 12 semitones of bass
-    let mut harmony_candidates: Vec<RawStemNote> = harmony
+    let harmony_filtered: Vec<RawStemNote> = harmony
         .iter()
         .copied()
-        .filter(|n| n.duration_sec >= 0.16 && key.contains_pitch(n.pitch) && n.strength >= 0.35)
+        .filter(|n| n.duration_sec >= 0.14 && key.contains_pitch(n.pitch) && n.strength >= 0.35)
+        .collect();
+
+    let harmony_shift = compute_uniform_octave_shift(&harmony_filtered, 48, 67);
+    let mut harmony_candidates: Vec<RawStemNote> = harmony_filtered
+        .into_iter()
         .map(|mut n| {
-            while n.pitch < 43 {
-                n.pitch += 12;
-            }
-            while n.pitch > 64 {
-                n.pitch -= 12;
-            }
+            n.pitch = shift_pitch_preserving_range(n.pitch, harmony_shift, 43, 64);
             n
         })
         .collect();
@@ -354,10 +380,9 @@ fn arrange_left_hand(
             added_in_cluster = 0;
         }
         if added_in_cluster >= 2 {
-            continue; // Cap Left-Hand density so chords stay clean and playable
+            continue;
         }
 
-        // Avoid colliding with active Right-Hand melody notes
         let collides_rh = rh_melody.iter().any(|r| {
             let r_end = r.start_sec + r.duration_sec;
             r.start_sec <= h.start_sec + 0.05
@@ -368,12 +393,11 @@ fn arrange_left_hand(
             continue;
         }
 
-        // Enforce 1-octave human hand span above active bass root
         if let Some(b) = mono_bass.iter().find(|b| {
             b.start_sec <= h.start_sec + 0.05 && (b.start_sec + b.duration_sec) >= h.start_sec
         }) {
-            let span = (h.pitch as i16 - b.pitch as i16).abs();
-            if span == 0 || span > 12 {
+            let span = h.pitch as i16 - b.pitch as i16;
+            if span <= 0 || span > 12 {
                 continue;
             }
         }
@@ -390,15 +414,17 @@ fn arrange_left_hand(
     result
 }
 
-/// Quantizes raw seconds onto a 1/16th-note musical grid with a 1-beat lead-in.
-fn quantize_to_events(
+/// Converts exact timestamps into canonical ticks (preserving real musical micro-timing)
+/// with a 1-beat lead-in and 35ms duplicate suppression.
+fn convert_to_events(
     raw: &[RawStemNote],
     tempo_map: &TempoMap,
     hand: Hand,
     next_id: &mut u32,
 ) -> Vec<NoteEvent> {
-    let grid: Tick = (ARRANGER_PPQ / 4) as Tick; // 120 ticks = 1/16th note
     let lead_in: Tick = ARRANGER_PPQ as Tick;
+    let min_dur_ticks: Tick = (ARRANGER_PPQ / 8) as Tick; // 60 ticks
+    let dedup_ticks: Tick = tempo_map.duration_ms_to_ticks_at(0, 35).max(16);
 
     let mut events: Vec<NoteEvent> = Vec::with_capacity(raw.len());
     for n in raw {
@@ -406,20 +432,20 @@ fn quantize_to_events(
             continue;
         };
 
-        let raw_start = tempo_map.us_to_tick((n.start_sec * 1_000_000.0).round() as u64);
-        let raw_end =
-            tempo_map.us_to_tick(((n.start_sec + n.duration_sec) * 1_000_000.0).round() as u64);
+        let start_tick = tempo_map
+            .us_to_tick((n.start_sec.max(0.0) * 1_000_000.0).round() as u64)
+            .saturating_add(lead_in);
+        let end_tick = tempo_map
+            .us_to_tick(((n.start_sec + n.duration_sec).max(0.0) * 1_000_000.0).round() as u64)
+            .saturating_add(lead_in);
+        let duration_ticks = end_tick.saturating_sub(start_tick).max(min_dur_ticks);
 
-        let snapped_start = ((raw_start + grid / 2) / grid) * grid + lead_in;
-        let snapped_end = ((raw_end + grid / 2) / grid) * grid + lead_in;
-        let duration_ticks = snapped_end.saturating_sub(snapped_start).max(grid);
-
-        // Avoid duplicate identical pitch on the exact same quantized tick
+        // Drop duplicate identical pitch triggered within 35ms
         if events
             .iter()
             .rev()
             .take(8)
-            .any(|e| e.start_tick == snapped_start && e.pitch == pitch)
+            .any(|e| e.pitch == pitch && start_tick.abs_diff(e.start_tick) <= dedup_ticks)
         {
             continue;
         }
@@ -431,7 +457,7 @@ fn quantize_to_events(
         events.push(NoteEvent {
             id,
             pitch,
-            start_tick: snapped_start,
+            start_tick,
             duration_ticks,
             velocity: Velocity::new(vel),
             hand,
@@ -461,12 +487,33 @@ mod tests {
     }
 
     #[test]
+    fn arranger_preserves_melody_contour_across_middle_c() {
+        // Descending phrase E4 -> D4 -> C4 -> B3 -> A3 must NOT jump up to B4/A4!
+        let bundle = StemNoteBundle {
+            title: "Contour Test".into(),
+            bpm: 120.0,
+            vocals: vec![
+                RawStemNote { pitch: 64, start_sec: 0.0, duration_sec: 0.4, strength: 0.9 },
+                RawStemNote { pitch: 62, start_sec: 0.5, duration_sec: 0.4, strength: 0.9 },
+                RawStemNote { pitch: 60, start_sec: 1.0, duration_sec: 0.4, strength: 0.9 },
+                RawStemNote { pitch: 59, start_sec: 1.5, duration_sec: 0.4, strength: 0.9 },
+                RawStemNote { pitch: 57, start_sec: 2.0, duration_sec: 0.4, strength: 0.9 },
+            ],
+            bass: vec![],
+            harmony: vec![],
+        };
+
+        let project = PianoArranger::arrange_cover(&bundle);
+        let pitches: Vec<u8> = project.tracks[0].notes.iter().map(|n| n.pitch.raw()).collect();
+        assert_eq!(pitches, vec![64, 62, 60, 59, 57]);
+    }
+
+    #[test]
     fn arranger_absorbs_vocal_vibrato_and_caps_left_hand_span() {
         let bundle = StemNoteBundle {
             title: "Ballad".into(),
             bpm: 120.0,
             vocals: vec![
-                // Steady C4 with a brief 60ms C#4 vibrato wobble
                 RawStemNote { pitch: 60, start_sec: 0.0, duration_sec: 0.4, strength: 0.9 },
                 RawStemNote { pitch: 61, start_sec: 0.41, duration_sec: 0.06, strength: 0.6 },
                 RawStemNote { pitch: 60, start_sec: 0.48, duration_sec: 0.4, strength: 0.9 },
@@ -476,9 +523,7 @@ mod tests {
                 RawStemNote { pitch: 48, start_sec: 0.0, duration_sec: 1.0, strength: 0.95 },
             ],
             harmony: vec![
-                // G3 (55) is within 1 octave of C3 (48) -> kept
                 RawStemNote { pitch: 55, start_sec: 0.0, duration_sec: 0.8, strength: 0.7 },
-                // E4 (64) is > 12 semitones above C3 (48) -> rejected for playable span
                 RawStemNote { pitch: 64, start_sec: 0.0, duration_sec: 0.8, strength: 0.7 },
             ],
         };
@@ -486,11 +531,9 @@ mod tests {
         let project = PianoArranger::arrange_cover(&bundle);
         assert_eq!(project.tracks.len(), 2);
 
-        // Vibrato C#4 must be pruned/absorbed leaving clean C4 + E4
         let rh_pitches: Vec<u8> = project.tracks[0].notes.iter().map(|n| n.pitch.raw()).collect();
         assert!(!rh_pitches.contains(&61), "vibrato C#4 should be absorbed: {rh_pitches:?}");
 
-        // Left hand keeps C3 + G3, rejects E4 (> 1 octave span)
         let lh_pitches: Vec<u8> = project.tracks[1].notes.iter().map(|n| n.pitch.raw()).collect();
         assert!(lh_pitches.contains(&48));
         assert!(lh_pitches.contains(&55));

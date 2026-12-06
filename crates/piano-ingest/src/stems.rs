@@ -1,10 +1,17 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use piano_core::score::SongProject;
 use stem_splitter_core::{SplitOptions, ensure_model, set_download_progress_callback, split_file};
+
+use crate::IngestError;
+use crate::arranger::{PianoArranger, StemNoteBundle};
+use crate::audio_file::decode_stereo_audio;
+use crate::extractor::{SpectralStemExtractor, StemNoteExtractor, StemRole};
+use crate::transcriber::{AudioBuffer, AudioTranscriber};
 
 pub const DEFAULT_STEM_MODEL: &str = "htdemucs_ort_v1";
 
@@ -18,22 +25,29 @@ where
         .map_err(|e| IngestError::ExternalTool(format!("model download failed: {e}")))?;
     Ok(())
 }
-use crate::IngestError;
-use crate::arranger::{PianoArranger, StemNoteBundle};
-use crate::audio_file::decode_stereo_audio;
-use crate::transcriber::{AudioBuffer, AudioTranscriber, SpectralDspTranscriber};
 
 /// Pure-Rust Full-Song Piano Cover Pipeline:
 /// 1. HTDemucs ONNX 4-stem separation (vocals / drums / bass / other)
 /// 2. Discards drums completely
 /// 3. Role-specific note extraction per stem (ready for Basic Pitch swap in Step 4B.2)
 /// 4. Musical two-hand arrangement via `PianoArranger`
-#[derive(Debug, Default)]
-pub struct StemCoverTranscriber;
+pub struct StemCoverTranscriber {
+    extractor: Arc<dyn StemNoteExtractor>,
+}
 
 impl StemCoverTranscriber {
     pub fn new() -> Self {
-        Self
+        Self::with_extractor(Arc::new(SpectralStemExtractor))
+    }
+
+    pub fn with_extractor(extractor: Arc<dyn StemNoteExtractor>) -> Self {
+        Self { extractor }
+    }
+}
+
+impl Default for StemCoverTranscriber {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -86,21 +100,22 @@ impl AudioTranscriber for StemCoverTranscriber {
         // Drums stem (`split.drums_path`) is intentionally discarded!
         on_progress(0.72, "Extracting melody from isolated vocals stem...");
         let vocals_buf = decode_stereo_audio(Path::new(&split.vocals_path))?;
-        let (vocals_notes, vocals_bpm) = SpectralDspTranscriber::for_vocals_stem()
-            .extract_raw_notes(
-                &vocals_buf.to_mono(),
-                vocals_buf.sample_rate,
-                0.72,
-                0.80,
-                "Transcribing isolated vocal melody...",
-                on_progress,
-            )?;
+        let (vocals_notes, vocals_bpm) = self.extractor.extract_stem_notes(
+            &vocals_buf.to_mono(),
+            vocals_buf.sample_rate,
+            StemRole::Vocals,
+            0.72,
+            0.80,
+            "Transcribing isolated vocal melody...",
+            on_progress,
+        )?;
 
         on_progress(0.80, "Extracting root bassline from isolated bass stem...");
         let bass_buf = decode_stereo_audio(Path::new(&split.bass_path))?;
-        let (bass_notes, bass_bpm) = SpectralDspTranscriber::for_bass_stem().extract_raw_notes(
+        let (bass_notes, bass_bpm) = self.extractor.extract_stem_notes(
             &bass_buf.to_mono(),
             bass_buf.sample_rate,
+            StemRole::Bass,
             0.80,
             0.87,
             "Transcribing isolated bass stem...",
@@ -109,15 +124,15 @@ impl AudioTranscriber for StemCoverTranscriber {
 
         on_progress(0.87, "Extracting chords from isolated harmony stem...");
         let other_buf = decode_stereo_audio(Path::new(&split.other_path))?;
-        let (harmony_notes, other_bpm) = SpectralDspTranscriber::for_harmony_stem()
-            .extract_raw_notes(
-                &other_buf.to_mono(),
-                other_buf.sample_rate,
-                0.87,
-                0.94,
-                "Transcribing isolated harmony stem...",
-                on_progress,
-            )?;
+        let (harmony_notes, other_bpm) = self.extractor.extract_stem_notes(
+            &other_buf.to_mono(),
+            other_buf.sample_rate,
+            StemRole::Harmony,
+            0.87,
+            0.94,
+            "Transcribing isolated harmony stem...",
+            on_progress,
+        )?;
 
         if vocals_notes.is_empty() && bass_notes.is_empty() && harmony_notes.is_empty() {
             return Err(IngestError::TranscriptionFailed(
@@ -167,13 +182,13 @@ fn write_stereo_wav_16bit(
     w.write_all(b"WAVE")?;
 
     w.write_all(b"fmt ")?;
-    w.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
-    w.write_all(&1u16.to_le_bytes())?; // PCM format = 1
-    w.write_all(&2u16.to_le_bytes())?; // Stereo
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;
+    w.write_all(&2u16.to_le_bytes())?;
     w.write_all(&sample_rate.to_le_bytes())?;
-    w.write_all(&(sample_rate * 4).to_le_bytes())?; // Byte rate
-    w.write_all(&4u16.to_le_bytes())?; // Block align
-    w.write_all(&16u16.to_le_bytes())?; // Bits per sample
+    w.write_all(&(sample_rate * 4).to_le_bytes())?;
+    w.write_all(&4u16.to_le_bytes())?;
+    w.write_all(&16u16.to_le_bytes())?;
 
     w.write_all(b"data")?;
     w.write_all(&data_bytes.to_le_bytes())?;

@@ -5,7 +5,7 @@ pub mod notes_text;
 pub mod stems;
 pub mod transcriber;
 pub mod youtube;
-
+pub mod extractor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,10 +13,11 @@ use piano_core::score::SongProject;
 use thiserror::Error;
 
 use crate::audio_file::AudioFileIngestor;
+use crate::extractor::{BasicPitchExtractor, SoloNeuralTranscriber};
 use crate::midi::MidiIngestor;
 use crate::notes_text::TextNotesIngestor;
 use crate::stems::StemCoverTranscriber;
-use crate::transcriber::{AudioTranscriber, SpectralDspTranscriber};
+use crate::transcriber::AudioTranscriber;
 use crate::youtube::YouTubeIngestor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +75,6 @@ pub struct IngestRouter {
 }
 
 impl IngestRouter {
-    pub fn default_router() -> Self {
-        let cover: Arc<dyn AudioTranscriber> = Arc::new(StemCoverTranscriber::new());
-        let solo: Arc<dyn AudioTranscriber> = Arc::new(SpectralDspTranscriber::new());
-        Self::with_transcribers(cover, solo)
-    }
-
     pub fn with_transcribers(
         cover: Arc<dyn AudioTranscriber>,
         solo: Arc<dyn AudioTranscriber>,
@@ -113,5 +108,13 @@ impl IngestRouter {
             }
         }
         Err(IngestError::UnsupportedSource)
+    }
+
+    pub fn default_router() -> Self {
+        let extractor = BasicPitchExtractor::new_or_fallback();
+        let cover: Arc<dyn AudioTranscriber> =
+            Arc::new(StemCoverTranscriber::with_extractor(Arc::clone(&extractor)));
+        let solo: Arc<dyn AudioTranscriber> = Arc::new(SoloNeuralTranscriber::new(extractor));
+        Self::with_transcribers(cover, solo)
     }
 }
