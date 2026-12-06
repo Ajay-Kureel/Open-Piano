@@ -81,4 +81,4 @@ LH: R:4 [A2 E3 A3]:1.5 R:2 [E2 E3 G#3]:1.5
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+All rights reserved. See [LICENSE](LICENSE) for usage terms.

@@ -45,3 +45,6 @@ Thumbs.db
 *.db-wal
 *.db-shm
 .open-piano-data/
+
+LICENSE-APACHE
+LICENSE-MIT
